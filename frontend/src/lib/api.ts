@@ -20,6 +20,15 @@ export interface Meta {
     u_star: number[]; epsilon: number; norm: number[];
     c_star?: number; cost_unit?: string;
   };
+  // Cost is a DERIVED readout (the cheapest realization of a mix), never an
+  // axis: `available` is false for a polytope that shipped no epigraph rows, and
+  // every cost surface hides itself when it is.
+  cost?: {
+    available: boolean;
+    c_star: number;
+    epsilon: number;
+    unit: string;
+  };
   diagnostics: { method: string; rhat: number[]; ess: number[] };
   dataset: DatasetInfo; // which data is currently loaded (default vs uploaded)
 }
@@ -41,6 +50,10 @@ export interface SamplesData {
   fields: string[];
   values: number[][]; // (n, fields)
   index: number[];
+  /** cheapest realization of each returned design, in the dataset's cost unit */
+  cost?: number[];
+  /** the same, as a fraction of the epsilon band: 0 = optimal, 1 = the cap */
+  cost_premium?: number[];
 }
 
 export interface Cluster {
@@ -153,6 +166,8 @@ export interface PreloadedDataset {
   id: string;
   name: string;
   n_axes: number;
+  /** the one an id-less request resolves to — the landing page preselects it */
+  default?: boolean;
 }
 
 export interface DatasetList {
@@ -307,9 +322,22 @@ export interface FlexRange {
   max: number | null;
 }
 
+/** What the current question costs: the cheapest design that still satisfies it.
+ *  `premium` is on the epsilon band (0..1), `premium_pct` is the percentage over
+ *  the optimum, `delta` the absolute difference in the dataset's cost unit. */
+export interface Price {
+  feasible: boolean;
+  premium: number | null;
+  premium_pct?: number;
+  cost: number | null;
+  delta: number | null;
+}
+
 export interface Flexibility {
   feasible: boolean;
   ranges: FlexRange[];
+  /** null when the polytope carries no cost information */
+  price?: Price | null;
 }
 
 export function getShadowPairs(): Promise<{ pairs: ShadowPair[] }> {
@@ -323,7 +351,11 @@ export function flipGaps(g: CornerGaps): CornerGaps {
   return { LL: g.LL, UR: g.UR, LR: g.UL, UL: g.LR };
 }
 
-export type DependenceMetric = "dcor" | "mi" | "pearson";
+/** `geom` is not measured on the cloud at all: it is 1 - boxiness of the exact
+ *  facet, i.e. the fraction of the rectangle of individually-possible pairs that
+ *  is not jointly possible. Deterministic and sample-free, but it answers a
+ *  different question — see generate.geometric_coupling. */
+export type DependenceMetric = "dcor" | "mi" | "pearson" | "geom";
 
 export interface Dependence {
   sampler: string;
@@ -332,22 +364,151 @@ export interface Dependence {
   dcor: number[][];    // distance correlation, [0,1], 0 iff independent
   mi: number[][];      // mutual information (nats), k-NN estimate
   pearson: number[][]; // linear baseline, [-1,1]
+  /** 1 - boxiness of the exact facet; null if the facet sweep is unavailable */
+  geom?: number[][] | null;
 }
 
 export function getDependence(sampler: string): Promise<Dependence> {
   return getJSON<Dependence>(`/api/dependence?${new URLSearchParams({ sampler })}`);
 }
 
+/** `budget` is a cost CEILING on the same 0..1 band as `cost_premium`: null (or
+ *  1) leaves the dataset's own epsilon in place, 0.2 means "within a fifth of the
+ *  epsilon band", i.e. +2% of optimal when epsilon = 0.1. It is a constraint like
+ *  a brush — it genuinely shrinks the body every LP below solves over. There is
+ *  no floor: `cost >= t` is not convex-representable. */
 export function getShadow(
   x: string,
   y: string,
   constraints: ConstraintInput[] = [],
+  budget: number | null = null,
 ): Promise<Shadow> {
-  return postJSON<Shadow>("/api/shadow", { x, y, constraints });
+  return postJSON<Shadow>("/api/shadow", { x, y, constraints, budget });
 }
 
-export function getFlexibility(constraints: ConstraintInput[] = []): Promise<Flexibility> {
-  return postJSON<Flexibility>("/api/flexibility", { constraints });
+/** How much one other lever's room depends on where you stand in a pair's
+ *  facet. `ceil_min` is the lowest its ceiling gets anywhere in the facet,
+ *  `floor_max` the highest its floor gets; `swing` is the larger loss as a share
+ *  of the lever's own range (`lo`..`hi`), and `side` says which end moves. */
+export interface ThirdLever {
+  axis: string;
+  side: "high" | "low";
+  lo: number;
+  hi: number;
+  ceil_min: number;
+  floor_max: number;
+  swing_high: number;
+  swing_low: number;
+  swing: number;
+}
+export function getThirdLevers(x: string, y: string): Promise<{ x: string; y: string; levers: ThirdLever[] }> {
+  return postJSON("/api/third_levers", { x, y });
+}
+
+export interface ConditionalFacet {
+  x: string; y: string; z: string;
+  range: [number | null, number | null];
+  /** facet of the designs with z >= t, at round values of t (nested, shrinking
+   *  as t rises) */
+  floor: { t: number; polygon: number[][] }[];
+  /** facet of the designs with z <= t */
+  ceiling: { t: number; polygon: number[][] }[];
+}
+
+/** The exact interval a third lever has to land in at one point (px, py) of the
+ *  x–y facet, under the current constraints and budget. */
+export function getRangeAt(
+  x: string, y: string, z: string, px: number, py: number,
+  constraints: ConstraintInput[] = [], budget: number | null = null,
+): Promise<{ feasible: boolean; min?: number; max?: number }> {
+  return postJSON("/api/range_at", { x, y, z, px, py, constraints, budget });
+}
+export function getConditional(
+  x: string, y: string, z: string,
+  constraints: ConstraintInput[] = [], budget: number | null = null,
+): Promise<ConditionalFacet> {
+  return postJSON<ConditionalFacet>("/api/conditional", { x, y, z, constraints, budget });
+}
+
+export interface Triple {
+  x: string; y: string; z: string;
+  side: "high" | "low";
+  threshold: number;
+  joint: number;
+  total: number;
+}
+export function getTriples(): Promise<{ triples: Triple[]; complete: boolean }> {
+  return getJSON("/api/triples");
+}
+
+/** Density of designs under a 2-D projection: `values` is row-major
+ *  (iy * grid + ix), 1 at the densest cell, over the exact extent `x` × `y`.
+ *  Estimated from hit-and-run chords inside the body being asked about — see
+ *  generate.density_grid. */
+export interface DensityGrid {
+  feasible: boolean;
+  grid: number;
+  x: [number, number];
+  y: [number, number];
+  values: number[];
+}
+/** For the Map: a frame over the normalized axes (coordinates are w·x). */
+export function getFrameDensity(
+  w1: number[], w2: number[],
+  constraints: ConstraintInput[] = [], budget: number | null = null,
+): Promise<DensityGrid> {
+  return postJSON<DensityGrid>("/api/density", { w1, w2, constraints, budget });
+}
+/** For a facet: two axis names, physical units. */
+export function getPairDensity(
+  x: string, y: string,
+  constraints: ConstraintInput[] = [], budget: number | null = null,
+): Promise<DensityGrid> {
+  return postJSON<DensityGrid>("/api/density", { x, y, constraints, budget });
+}
+
+export interface DesignAt {
+  feasible: boolean;
+  values?: number[];        // physical, all axes
+  norm?: number[];
+  /** how the one design was chosen among all that land on the spot */
+  rule?: "cheapest" | "central";
+  cost?: number;
+  cost_premium?: number;
+  premium_pct?: number;
+}
+/** A real design landing exactly on a Map position `p` (in w·x coordinates). */
+export function getDesignAt(
+  w1: number[], w2: number[], p: number[],
+  constraints: ConstraintInput[] = [], budget: number | null = null,
+): Promise<DesignAt> {
+  return postJSON<DesignAt>("/api/design_at", { w1, w2, p, constraints, budget });
+}
+
+export interface Outline {
+  feasible: boolean;
+  /** hull of the body under the projection, in w·x over normalized x */
+  polygon: number[][];
+  /** one per requested cost ceiling, on the unconstrained body */
+  rings: { level: number; polygon: number[][] }[];
+}
+
+/** Exact outline of the body under a linear 2-D projection (`w1`, `w2` over the
+ *  normalized axes), optionally constrained, plus nested cost contours. */
+export function getOutline(
+  w1: number[], w2: number[],
+  constraints: ConstraintInput[] = [],
+  budget: number | null = null,
+  levels: number[] = [],
+): Promise<Outline> {
+  return postJSON<Outline>("/api/outline", { w1, w2, constraints, budget, levels });
+}
+
+export function getFlexibility(
+  constraints: ConstraintInput[] = [],
+  budget: number | null = null,
+): Promise<Flexibility> {
+  return postJSON<Flexibility>("/api/flexibility", { constraints, budget });
 }
 
 export interface Marginals {
@@ -365,8 +526,10 @@ export interface Marginals {
  *  combination by how many ways the hidden axes realize it — and so is identical
  *  whether or not an axis is hidden). Costs ~3.5 ms/sample, hence the debounce.
  *  With every axis shown the backend returns the base cloud unchanged. */
-export function getMarginals(axes: string[], n = 1500): Promise<Marginals> {
-  return postJSON<Marginals>("/api/marginals", { axes, n });
+export function getMarginals(
+  axes: string[], n = 1500, budget: number | null = null,
+): Promise<Marginals> {
+  return postJSON<Marginals>("/api/marginals", { axes, n, budget });
 }
 
 export interface GenerateResult {
@@ -376,6 +539,10 @@ export interface GenerateResult {
   values: number[][]; // physical units, all axes
   fields: string[];
   radius: number;
+  /** cheapest realization of each candidate, like `/api/samples` ships for the
+   *  base cloud (absent on a polytope with no cost epigraph) */
+  cost?: number[];
+  cost_premium?: number[];
 }
 
 export function generate(body: {
@@ -383,6 +550,7 @@ export function generate(body: {
   n: number;
   seed?: number;
   constraints: ConstraintInput[];
+  budget?: number | null;
 }): Promise<GenerateResult> {
   return postJSON<GenerateResult>("/api/generate", body);
 }

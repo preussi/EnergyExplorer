@@ -87,14 +87,65 @@ def build_constraints(ds, constraints):
     return rows, bnds
 
 
-def _constrained_system(ds, constraints):
-    """Base polytope plus the user's physical-unit constraints as extra rows."""
+def _constrained_system(ds, constraints, budget=None):
+    """Base polytope plus the user's physical-unit constraints as extra rows, and
+    optionally a cost CEILING.
+
+    `budget` is a premium on the same 0..1 band the epigraph uses (1.0 = the
+    dataset's own epsilon, i.e. no extra limit). It becomes one halfspace per
+    envelope piece, so the near-optimal body stays a polytope and every LP below
+    keeps working unchanged. Only a ceiling is expressible: `cost >= t` is the
+    complement of a convex sublevel set — see Dataset.budget_rows.
+    """
     A, b = ds.A, ds.b
     rows, bnds = build_constraints(ds, constraints or [])
     if rows:
         A = np.vstack([A, np.array(rows)])
         b = np.concatenate([b, np.array(bnds)])
+    if _budget_active(ds, budget):
+        bA, bb = ds.budget_rows(budget)
+        A = np.vstack([A, bA])
+        b = np.concatenate([b, bb])
     return A, b
+
+
+def _budget_active(ds, budget) -> bool:
+    """A budget only bites when the dataset can price and it is under the cap."""
+    return (budget is not None and getattr(ds, "has_cost", False)
+            and float(budget) < 1.0 - 1e-12)
+
+
+def price(ds, constraints=None, budget=None):
+    """Cheapest design satisfying the current constraints — the price of the
+    question the user just asked.
+
+    Solved in the LIFTED space: minimizing the envelope `max_r (a_r·x - b_r)/k_r`
+    is a minimax, so we reintroduce the epigraph variable t, keep the pieces as
+    `a_r·x - k_r·t <= b_r`, and minimize t. One LP, exact, and it is the only
+    honest direction to ask in — the most expensive design in a region is a
+    convex MAXIMIZATION and is not answerable this way.
+    """
+    if not getattr(ds, "has_cost", False):
+        return None
+    A, b = _constrained_system(ds, constraints, budget)
+    n = A.shape[1]
+    # [A | 0] (x,t) <= b   and   [a_r | -k_r] (x,t) <= b_r
+    A_lift = np.vstack([
+        np.hstack([A, np.zeros((A.shape[0], 1))]),
+        np.hstack([ds._cost_A, -ds._cost_k[:, None]]),
+    ])
+    b_lift = np.concatenate([b, ds._cost_b])
+    c = np.zeros(n + 1)
+    c[n] = 1.0
+    res = linprog(c, A_ub=A_lift, b_ub=b_lift,
+                  bounds=[(None, None)] * n + [(0.0, 1.0)], method="highs")
+    if not res.success:
+        return {"feasible": False, "premium": None, "cost": None, "delta": None}
+    t = float(np.clip(res.x[n], 0.0, 1.0))
+    cost = float(ds.c_star * (1.0 + ds.epsilon * t))
+    return {"feasible": True, "premium": t,
+            "premium_pct": float(100.0 * ds.epsilon * t),
+            "cost": cost, "delta": float(cost - ds.c_star)}
 
 
 # Every cache below is keyed to *its* dataset (`ds.cache`), not to module state:
@@ -216,7 +267,8 @@ def classify_facet(gaps, x_axis: str, y_axis: str) -> dict:
             "detail": f"{needs} at scale requires {needed}"}
 
 
-def shadow(ds, x_axis: str, y_axis: str, constraints=None, n_dirs: int = 72):
+def shadow(ds, x_axis: str, y_axis: str, constraints=None, n_dirs: int = 72,
+           budget=None):
     """Exact 2-D shadow (orthogonal projection) of the (optionally constrained)
     polytope onto two axes, via support-function LPs: for each direction theta,
     maximize cos(t)*x_i + sin(t)*x_j over the polytope; the maximizers' (x_i, x_j)
@@ -225,12 +277,14 @@ def shadow(ds, x_axis: str, y_axis: str, constraints=None, n_dirs: int = 72):
         raise KeyError(f"unknown axis {x_axis!r}/{y_axis!r}")
     i, j = ds.axes.index(x_axis), ds.axes.index(y_axis)
     cons = constraints or []
-    key = (i, j) if not cons else None
+    # only the pristine facet is cached: a constrained or budgeted one is a
+    # different body, and caching it under (i, j) would serve it as the base
+    key = (i, j) if not cons and not _budget_active(ds, budget) else None
     shadows = _slot(ds, "shadow", {})   # (i, j) -> unconstrained shadow result
     if key is not None and key in shadows:
         return shadows[key]
 
-    A, b = _constrained_system(ds, cons)
+    A, b = _constrained_system(ds, cons, budget)
     n = len(ds.axes)
     bounds = [(None, None)] * n
     pts = []
@@ -283,6 +337,562 @@ def shadow(ds, x_axis: str, y_axis: str, constraints=None, n_dirs: int = 72):
     if key is not None:
         shadows[key] = result
     return result
+
+
+def _support_polygon(A, b, w1, w2, n_dirs: int):
+    """Shadow of {x : A x <= b} under the linear map x -> (w1.x, w2.x), by
+    support-function LPs. Returns the hull vertices in order, or [] if empty."""
+    n = A.shape[1]
+    bounds = [(None, None)] * n
+    pts = []
+    for th in np.linspace(0.0, 2.0 * np.pi, n_dirs, endpoint=False):
+        c = -(np.cos(th) * w1 + np.sin(th) * w2)
+        res = linprog(c, A_ub=A, b_ub=b, bounds=bounds, method="highs")
+        if res.success:
+            pts.append((float(w1 @ res.x), float(w2 @ res.x)))
+    if not pts:
+        return []
+    P = np.unique(np.round(np.array(pts), 9), axis=0)
+    if P.shape[0] < 3:
+        return P.tolist()
+    try:
+        from scipy.spatial import ConvexHull, QhullError
+        return P[ConvexHull(P).vertices].tolist()
+    except QhullError:
+        return P.tolist()
+
+
+def outline(ds, w1, w2, constraints=None, budget=None, levels=(), n_dirs: int = 64):
+    """The exact outline of the near-optimal body under ANY linear 2-D projection
+    of the normalized axes — which is what every Map projection is (PCA loadings,
+    star-coordinate anchors). `shadow()` is the special case w = unit vectors.
+
+    A projected sample cloud is a blob with no edge: hit-and-run thins out toward
+    the boundary, so where the dots stop says nothing about where the body stops.
+    This is the real edge, and it is what makes the Map readable as a map.
+
+    `levels` adds one polygon per cost ceiling (same 0..1 band as `budget`) on the
+    UNCONSTRAINED body: nested contours of "reachable within this budget". Each
+    one is exact in the direction that matters — a position outside it cannot be
+    built for that money by ANY design. Inside means some design there can, not
+    that the dot drawn there does.
+
+    Not cached: the frame is a request parameter (star anchors move under the
+    user's hand) and it is ~64 LPs, a few tens of ms.
+    """
+    n = len(ds.axes)
+    w1 = np.asarray(w1, dtype=float)
+    w2 = np.asarray(w2, dtype=float)
+    if w1.shape != (n,) or w2.shape != (n,):
+        raise KeyError(f"projection weights must have {n} entries (one per axis)")
+    A, b = _constrained_system(ds, constraints or [], budget)
+    poly = _support_polygon(A, b, w1, w2, n_dirs)
+    rings = []
+    if getattr(ds, "has_cost", False):
+        for lv in levels:
+            lv = float(lv)
+            if not (0.0 < lv < 1.0):
+                continue
+            rA, rb = _constrained_system(ds, [], lv)
+            rp = _support_polygon(rA, rb, w1, w2, max(24, n_dirs // 2))
+            if len(rp) >= 3:
+                rings.append({"level": lv, "polygon": rp})
+    return {"feasible": len(poly) >= 3, "polygon": poly, "rings": rings}
+
+
+def hit_and_run_chords(A, b, n_iter: int, x0, seed: int = 42, burn: int = 250, L=None):
+    """Hit-and-run that keeps every CHORD, not just the point drawn on it.
+
+    Returns (X, D, T0, T1): at step k the walk stood at X[k], drew direction
+    D[k], and the body's chord through it was X[k] + t·D[k], t in [T0[k], T1[k]].
+    The next point is uniform on that chord — a distribution we know exactly, so
+    an estimator can integrate along it instead of using the one sampled point.
+
+    `L` (n x n) shapes the directions: d = L·z instead of isotropic z. Any
+    full-support symmetric direction law keeps the uniform distribution
+    stationary; choosing L as a square root of the body's covariance ("rounding")
+    makes the walk step as far along the body's long axes as its short ones.
+    """
+    rng = np.random.default_rng(seed)
+    n = A.shape[1]
+    x = np.asarray(x0, dtype=float).copy()
+    X = np.empty((n_iter, n)); D = np.empty((n_iter, n))
+    T0 = np.empty(n_iter); T1 = np.empty(n_iter)
+    got, k, max_iter = 0, 0, burn + n_iter + 2000
+    while got < n_iter and k < max_iter:
+        k += 1
+        d = rng.standard_normal(n)
+        if L is not None:
+            d = L @ d
+        d /= np.linalg.norm(d) + 1e-12
+        Ad = A @ d
+        resid = np.maximum(b - A @ x, 0.0)
+        tmax, tmin = np.inf, -np.inf
+        pos = Ad > 1e-12
+        neg = Ad < -1e-12
+        if pos.any():
+            tmax = float(np.min(resid[pos] / Ad[pos]))
+        if neg.any():
+            tmin = float(np.max(resid[neg] / Ad[neg]))
+        if not (tmax - tmin > 1e-12) or not np.isfinite(tmax - tmin):
+            continue
+        if k > burn:
+            X[got] = x; D[got] = d; T0[got] = tmin; T1[got] = tmax
+            got += 1
+        x = x + rng.uniform(tmin, tmax) * d
+    return X[:got], D[:got], T0[:got], T1[:got]
+
+
+def _round_L(ds):
+    """Square root of the base cloud's covariance, for shaping walk directions.
+    Free (the cloud exists) and cached per dataset. Used for constrained bodies
+    too: any L keeps the walk correct, a roughly-right one keeps it fast."""
+    L = ds.cache.get("round_L")
+    if L is None:
+        X = ds.get_samples(None, "norm")
+        L = np.linalg.cholesky(np.cov(X.T) + 1e-9 * np.eye(X.shape[1]))
+        ds.cache["round_L"] = L
+    return L
+
+
+def density_grid(ds, w1, w2, constraints=None, budget=None, grid: int = 64,
+                 n_iter: int | None = None, strata: int = 16, seed: int = 42):
+    """The density of designs under a linear 2-D projection, on a grid — the
+    Rao-Blackwellised way.
+
+    Binning sampled POINTS spends one deposit per design and throws away what the
+    sampler knew: each hit-and-run step draws a whole chord through the body, and
+    the next design is uniform along it. Depositing the chord itself (here as
+    `strata` jittered points per chord, i.e. the conditional expectation by
+    stratified quadrature) uses every step of the walk — no thinning — and
+    spreads each over many cells. The walk's directions are also shaped by the
+    cloud's covariance (`_round_L`), which is where most of the gain comes from:
+    the residual error of a chord estimate is the walk's mixing, not bin noise.
+
+    Measured on v13's PCA frame, L1 error of the (lightly smoothed) density
+    against a 600k-step reference, whose own noise floor is ~0.04:
+        4,000 thinned points (32k steps, 0.40 s)   0.308
+        20,000 thinned points (160k steps, 2.0 s)  0.122   <- the base cloud
+        chords, isotropic, 40k steps (0.56 s)      0.144
+        chords, rounded,   40k steps (0.56 s)      0.084   <- a question
+        chords, rounded,  100k steps (1.4 s)       0.057   <- the pristine body
+
+    Honours the current constraints and budget: it is the density of the body
+    being asked about, so nothing in it can violate the question.
+
+    Returns `values` row-major (iy * grid + ix), scaled so the densest cell is 1,
+    over the exact extent of the projection (four LPs), in w·x over NORMALIZED x.
+    """
+    k = len(ds.axes)
+    w1 = np.asarray(w1, dtype=float)
+    w2 = np.asarray(w2, dtype=float)
+    if w1.shape != (k,) or w2.shape != (k,):
+        raise KeyError(f"projection weights must have {k} entries (one per axis)")
+    grid = int(max(16, min(grid, 128)))
+    A, b = _constrained_system(ds, constraints or [], budget)
+    x0, radius = chebyshev_center(A, b)
+    if x0 is None or radius < 1e-7:
+        return {"feasible": False}
+    ext = []
+    for w in (w1, w2):
+        lo = linprog(w, A_ub=A, b_ub=b, bounds=[(None, None)] * k, method="highs")
+        hi = linprog(-w, A_ub=A, b_ub=b, bounds=[(None, None)] * k, method="highs")
+        if not (lo.success and hi.success) or not (-hi.fun - lo.fun > 1e-12):
+            return {"feasible": False}
+        ext.append([float(lo.fun), float(-hi.fun)])
+    # the pristine body is asked for once and cached, so it gets the long walk
+    if n_iter is None:
+        n_iter = 40000 if (constraints or _budget_active(ds, budget)) else 100000
+    X, D, T0, T1 = hit_and_run_chords(A, b, int(max(2000, min(n_iter, 200000))), x0,
+                                      seed=seed, L=_round_L(ds))
+    rng = np.random.default_rng(seed + 1)
+    # stratified positions along each chord: one jittered point per stratum
+    S = (np.arange(strata)[None, :] + rng.random((len(T0), strata))) / strata
+    T = T0[:, None] + (T1 - T0)[:, None] * S
+    U = (X @ w1)[:, None] + T * (D @ w1)[:, None]
+    V = (X @ w2)[:, None] + T * (D @ w2)[:, None]
+    H, _, _ = np.histogram2d(U.ravel(), V.ravel(), bins=grid, range=ext)
+    H = H.T                                   # histogram2d is [x, y]; we want rows = y
+    m = float(H.max())
+    if m <= 0:
+        return {"feasible": False}
+    return {"feasible": True, "grid": grid, "x": ext[0], "y": ext[1],
+            "values": np.round(H / m, 4).ravel().tolist(), "chords": int(len(T0))}
+
+
+def pair_density(ds, x_axis: str, y_axis: str, constraints=None, budget=None):
+    """`density_grid` for one axis pair, in PHYSICAL units — the facet's density.
+    The pristine one is cached per pair (it is what every facet opens on)."""
+    if x_axis not in ds.axes or y_axis not in ds.axes:
+        raise KeyError(f"unknown axis {x_axis!r}/{y_axis!r}")
+    i, j = ds.axes.index(x_axis), ds.axes.index(y_axis)
+    cons = constraints or []
+    key = (i, j) if not cons and not _budget_active(ds, budget) else None
+    cache = _slot(ds, "pair_density", {})
+    if key is not None and key in cache:
+        return cache[key]
+    k = len(ds.axes)
+    w1 = np.zeros(k); w1[i] = ds._scale[i]
+    w2 = np.zeros(k); w2[j] = ds._scale[j]
+    out = density_grid(ds, w1, w2, cons, budget)
+    if out.get("feasible"):
+        out["x"] = [v + float(ds._offset[i]) for v in out["x"]]
+        out["y"] = [v + float(ds._offset[j]) for v in out["y"]]
+    out = {**out, "x_axis": x_axis, "y_axis": y_axis}
+    if key is not None:
+        cache[key] = out
+    return out
+
+
+def design_at(ds, w1, w2, p, constraints=None, budget=None):
+    """A real design that lands exactly on a clicked Map position.
+
+    The designs projecting to one point form a whole (n-2)-dimensional slice of
+    the body, so "the design here" needs a rule. With cost information it is the
+    CHEAPEST one there (one LP in the lifted space, like `price`) — deterministic,
+    and the one a decision-maker would ask for first. Without cost it is the mean
+    of the slice's per-axis extreme designs, a central point of it.
+
+    Honours the current constraints and budget, so a click outside the region
+    comes back infeasible rather than quietly returning something else.
+    """
+    k = len(ds.axes)
+    w1 = np.asarray(w1, dtype=float)
+    w2 = np.asarray(w2, dtype=float)
+    if w1.shape != (k,) or w2.shape != (k,) or len(p) != 2:
+        raise KeyError(f"projection weights must have {k} entries and p two")
+    A, b = _constrained_system(ds, constraints or [], budget)
+    Aeq, beq = np.vstack([w1, w2]), np.asarray(p, dtype=float)
+    free = [(None, None)] * k
+    x = None
+    if getattr(ds, "has_cost", False):
+        A_lift = np.vstack([
+            np.hstack([A, np.zeros((A.shape[0], 1))]),
+            np.hstack([ds._cost_A, -ds._cost_k[:, None]]),
+        ])
+        c = np.zeros(k + 1)
+        c[k] = 1.0
+        res = linprog(c, A_ub=A_lift, b_ub=np.concatenate([b, ds._cost_b]),
+                      A_eq=np.hstack([Aeq, np.zeros((2, 1))]), b_eq=beq,
+                      bounds=free + [(0.0, 1.0)], method="highs")
+        if res.success:
+            x = res.x[:k]
+    else:
+        xs = []
+        for i in range(k):
+            for sgn in (1.0, -1.0):
+                c = np.zeros(k)
+                c[i] = sgn
+                res = linprog(c, A_ub=A, b_ub=b, A_eq=Aeq, b_eq=beq, bounds=free, method="highs")
+                if res.success:
+                    xs.append(res.x)
+        if xs:
+            x = np.mean(xs, axis=0)
+    if x is None:
+        return {"feasible": False}
+    out = {"feasible": True, "norm": x.astype(float).tolist(),
+           "values": (x * ds._scale + ds._offset).astype(float).tolist(),
+           "rule": "cheapest" if getattr(ds, "has_cost", False) else "central"}
+    if getattr(ds, "has_cost", False):
+        t = float(ds.cost_norm(x[None, :])[0])
+        out["cost_premium"] = t
+        out["premium_pct"] = float(100.0 * ds.epsilon * t)
+        out["cost"] = float(ds.cost_phys(x[None, :])[0])
+    return out
+
+
+# ---- three-way structure: what a THIRD lever does to a pair's facet -----------
+# The matrix reads the body two axes at a time, and a pairwise view is blind to a
+# constraint that only binds three at once: in the unit cube, `x + y + z <= 2`
+# leaves every pairwise shadow a full square. What does show it is CONDITIONING —
+# hold z in its upper (or lower) half and look at the x-y facet again.
+#
+# Two things can then shrink the facet, and they must be told apart:
+#   * z narrows x's range, or y's, on its own. That is pairwise coupling (the x-z
+#     and y-z facets already say it), and it clips the facet with a RECTANGLE:
+#     the bounding box of the conditioned facet, i.e. the two exact ranges.
+#   * z removes COMBINATIONS of x and y that each still allows separately. That is
+#     the part no pair of axes can show.
+# So:  total = 1 - area(cond) / area(base)
+#      joint = 1 - area(cond) / area(base ∩ bbox(cond))
+# `joint` is 0 for any body whose constraints touch two axes at a time, and all
+# of it is exact up to the polygon resolution (areas of LP shadows — no samples).
+def _area(poly) -> float:
+    P = np.asarray(poly, dtype=float)
+    if P.ndim != 2 or len(P) < 3:
+        return 0.0
+    x, y = P[:, 0], P[:, 1]
+    return 0.5 * abs(float(x @ np.roll(y, -1) - y @ np.roll(x, -1)))
+
+
+def _clip_rect(poly, x0, x1, y0, y1):
+    """Sutherland-Hodgman clip of a convex polygon to an axis-aligned rectangle."""
+    out = [tuple(p) for p in poly]
+    for axis, bound, keep_le in ((0, x1, True), (0, x0, False), (1, y1, True), (1, y0, False)):
+        if not out:
+            break
+        src, out = out, []
+        inside = (lambda p: p[axis] <= bound + 1e-12) if keep_le else (lambda p: p[axis] >= bound - 1e-12)
+        for k in range(len(src)):
+            a, b = src[k], src[(k + 1) % len(src)]
+            ia, ib = inside(a), inside(b)
+            if ia:
+                out.append(a)
+            if ia != ib:
+                t = (bound - a[axis]) / ((b[axis] - a[axis]) or 1e-300)
+                out.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+    return out
+
+
+def _axis_range(ds, axis: str, constraints=None, budget=None):
+    for r in flexibility(ds, constraints or [], budget)["ranges"]:
+        if r["axis"] == axis:
+            return r["min"], r["max"]
+    return None, None
+
+
+def _joint_effect(base_poly, cond_poly):
+    """(total, joint) for one conditioned facet — see the block comment above."""
+    a0, a1 = _area(base_poly), _area(cond_poly)
+    if a0 <= 0:
+        return 0.0, 0.0
+    if a1 <= 0:
+        return 1.0, 0.0            # nothing survives: no combination to speak of
+    C = np.asarray(cond_poly, dtype=float)
+    box = _clip_rect(base_poly, C[:, 0].min(), C[:, 0].max(), C[:, 1].min(), C[:, 1].max())
+    ab = _area(box)
+    total = max(0.0, 1.0 - a1 / a0)
+    joint = max(0.0, 1.0 - a1 / ab) if ab > 0 else 0.0
+    return total, joint
+
+
+def _joint_levers(ds, x_axis: str, y_axis: str, n_dirs: int = 36):
+    """For one pair, how every OTHER axis reshapes its facet when held in its
+    upper or lower half. Sorted by `joint`, strongest first. Cached per pair
+    (base body only). Feeds `triples` — the DISCOVERY of three-way structure.
+    The facet's own chips use `third_levers` below, which answers a different,
+    decision-shaped question."""
+    if x_axis not in ds.axes or y_axis not in ds.axes:
+        raise KeyError(f"unknown axis {x_axis!r}/{y_axis!r}")
+    cache = _slot(ds, "joint_levers", {})
+    key = (x_axis, y_axis)
+    if key in cache:
+        return cache[key]
+    base = shadow(ds, x_axis, y_axis)["polygon"]
+    out = []
+    for z in ds.axes:
+        if z in (x_axis, y_axis):
+            continue
+        lo, hi = _axis_range(ds, z)
+        if lo is None or hi is None or hi - lo <= 0:
+            continue
+        mid = lo + 0.5 * (hi - lo)
+        best = None
+        for side, con in (("high", {"axis": z, "min": mid}), ("low", {"axis": z, "max": mid})):
+            s_ = shadow(ds, x_axis, y_axis, [con], n_dirs=n_dirs)
+            total, joint = _joint_effect(base, s_.get("polygon") or [])
+            if best is None or joint > best["joint"]:
+                best = {"axis": z, "side": side, "threshold": float(mid),
+                        "total": float(total), "joint": float(joint)}
+        out.append(best)
+    out.sort(key=lambda e: -e["joint"])
+    cache[key] = out
+    return out
+
+
+def third_levers(ds, x_axis: str, y_axis: str):
+    """For one pair: how much each OTHER lever's room depends on where you stand
+    in the pair's facet. This is what ranks the facet's "this choice also limits"
+    chips.
+
+    For a third lever z, `zmax(x, y)` is the most z still possible at a point of
+    the facet and `zmin(x, y)` the least. Both are evaluated (two LPs each) on a
+    lattice of points inside the facet, and
+
+        swing_high = mean over the facet of (hi - zmax) / (hi - lo)
+        swing_low  = mean over the facet of (zmin - lo) / (hi - lo)
+
+    i.e. the share of z's own range that standing somewhere in this facet takes
+    away ON AVERAGE, from the top or from the bottom. `swing` is the larger.
+
+    The WORST corner was tried first (zmax is concave, so its minimum sits at a
+    facet vertex and is exact) and rejected as a ranking: on v13 it reads 72-99%
+    for every lever of every pair, because an extreme corner of any facet spends
+    the whole cost allowance. It is still returned (`ceil_min`, `floor_max`) for
+    the tooltip, where "at worst" is a fair thing to say.
+
+    (`joint`, used for the three-way list, asks something else — whether the
+    effect is beyond what the pairwise facets already imply. That is the right
+    question for discovery and the wrong one for a decision: someone choosing a
+    point here wants to know what it costs them elsewhere, whatever the cause.)
+    """
+    if x_axis not in ds.axes or y_axis not in ds.axes:
+        raise KeyError(f"unknown axis {x_axis!r}/{y_axis!r}")
+    cache = _slot(ds, "third_levers", {})
+    key = (x_axis, y_axis)
+    if key in cache:
+        return cache[key]
+    P = np.asarray(shadow(ds, x_axis, y_axis)["polygon"], dtype=float)
+    out = []
+    if len(P) >= 3:
+        # an 8x8 lattice over the bounding box, kept where it falls inside the
+        # facet — plus the vertices pulled a hair inward for the worst case
+        (x0, y0), (x1, y1) = P.min(axis=0), P.max(axis=0)
+        gx = x0 + (np.arange(8) + 0.5) / 8 * (x1 - x0)
+        gy = y0 + (np.arange(8) + 0.5) / 8 * (y1 - y0)
+        inner = [(a, b) for a in gx for b in gy if _inside((a, b), P.tolist())]
+        verts = (P + 0.005 * (P.mean(axis=0) - P)).tolist()
+        for z in ds.axes:
+            if z in (x_axis, y_axis):
+                continue
+            lo, hi = _axis_range(ds, z)
+            if lo is None or hi is None or hi - lo <= 0:
+                continue
+            span = hi - lo
+            ups, downs = [], []
+            for a, b in inner:
+                r = range_at(ds, x_axis, y_axis, z, float(a), float(b))
+                if r.get("feasible"):
+                    ups.append((hi - r["max"]) / span)
+                    downs.append((r["min"] - lo) / span)
+            ceil_min, floor_max = hi, lo
+            for a, b in verts:
+                r = range_at(ds, x_axis, y_axis, z, float(a), float(b))
+                if r.get("feasible"):
+                    ceil_min = min(ceil_min, r["max"])
+                    floor_max = max(floor_max, r["min"])
+            up = float(np.clip(np.mean(ups), 0, 1)) if ups else 0.0
+            down = float(np.clip(np.mean(downs), 0, 1)) if downs else 0.0
+            out.append({"axis": z, "lo": float(lo), "hi": float(hi),
+                        "ceil_min": float(ceil_min), "floor_max": float(floor_max),
+                        "swing_high": up, "swing_low": down, "swing": max(up, down),
+                        "side": "high" if up >= down else "low"})
+    out.sort(key=lambda e: -e["swing"])
+    cache[key] = out
+    return out
+
+
+def _nice_ticks(lo: float, hi: float, n: int = 7) -> list[float]:
+    """Round values strictly inside (lo, hi), about `n` of them — steps of
+    1/2/2.5/5 x 10^k, like an axis. The contours sit on these so their values can
+    be read (and remembered) instead of being arbitrary fractions of a range."""
+    span = hi - lo
+    if not (span > 0):
+        return []
+    raw = span / max(1, n + 1)
+    mag = 10.0 ** np.floor(np.log10(raw))
+    step = next((m * mag for m in (1.0, 2.0, 2.5, 5.0, 10.0) if m * mag >= raw), 10.0 * mag)
+    first = np.ceil((lo + 1e-9 * span) / step) * step
+    ticks = np.arange(first, hi - 1e-9 * span, step)
+    return [float(t) for t in ticks if lo < t < hi]
+
+
+def conditional_facet(ds, x_axis: str, y_axis: str, z_axis: str,
+                      n_levels: int = 10, constraints=None, budget=None):
+    """Nested contours of a third lever over a pair's facet.
+
+    `floor[i]` is the exact x-y facet of the designs with z >= t_i, `ceiling[i]`
+    of those with z <= t_i. Read as a topographic map: z's highest feasible value
+    is a CONCAVE function over the facet and `floor` are its level sets (nested,
+    shrinking as t rises); `ceiling` are the level sets of its lowest feasible
+    value. If z were independent of the pair every contour would coincide with
+    the facet's own outline — the distance between them IS the dependence.
+
+    The levels are round values of z (`_nice_ticks`), about `n_levels` of them.
+    Nothing dictates the count — it used to be a hard-coded three at 25/50/75% of
+    the range, which was both too coarse to read a gradient from and landed on
+    values like 1,344.03. Each contour is one 48-LP shadow (~40 ms), so the count
+    is a legibility choice, not a cost one.
+
+    Honours the current constraints and budget, so it stays the facet of the
+    question being asked.
+    """
+    for a in (x_axis, y_axis, z_axis):
+        if a not in ds.axes:
+            raise KeyError(f"unknown axis {a!r}")
+    if len({x_axis, y_axis, z_axis}) < 3:
+        raise KeyError("x, y and z must be three different axes")
+    cons = list(constraints or [])
+    lo, hi = _axis_range(ds, z_axis, cons, budget)
+    base = {"x": x_axis, "y": y_axis, "z": z_axis, "range": [lo, hi],
+            "floor": [], "ceiling": []}
+    if lo is None or hi is None or hi - lo <= 0:
+        return base
+    for t in _nice_ticks(lo, hi, int(max(2, min(n_levels, 14)))):
+        for name, con in (("floor", {"axis": z_axis, "min": t}),
+                          ("ceiling", {"axis": z_axis, "max": t})):
+            s_ = shadow(ds, x_axis, y_axis, cons + [con], n_dirs=48, budget=budget)
+            if s_.get("feasible") and len(s_["polygon"]) >= 3 and _area(s_["polygon"]) > 0:
+                base[name].append({"t": float(t), "polygon": s_["polygon"]})
+    return base
+
+
+def range_at(ds, x_axis: str, y_axis: str, z_axis: str, px: float, py: float,
+             constraints=None, budget=None):
+    """The exact interval a third lever has to land in at ONE point of a facet:
+    min and max of z over the designs with x = px and y = py (two LPs), under the
+    current constraints and budget. This is what the facet's hover readout shows —
+    the contours only bracket it."""
+    for a in (x_axis, y_axis, z_axis):
+        if a not in ds.axes:
+            raise KeyError(f"unknown axis {a!r}")
+    if len({x_axis, y_axis, z_axis}) < 3:
+        raise KeyError("x, y and z must be three different axes")
+    A, b = _constrained_system(ds, constraints or [], budget)
+    k = len(ds.axes)
+    i, j, z = ds.axes.index(x_axis), ds.axes.index(y_axis), ds.axes.index(z_axis)
+    Aeq = np.zeros((2, k))
+    Aeq[0, i] = 1.0
+    Aeq[1, j] = 1.0
+    beq = np.array([(px - ds._offset[i]) / ds._scale[i], (py - ds._offset[j]) / ds._scale[j]])
+    c = np.zeros(k)
+    c[z] = 1.0
+    out = []
+    for sgn in (1.0, -1.0):
+        res = linprog(sgn * c, A_ub=A, b_ub=b, A_eq=Aeq, b_eq=beq,
+                      bounds=[(None, None)] * k, method="highs")
+        if not res.success:
+            return {"feasible": False}
+        out.append(float(res.x[z] * ds._scale[z] + ds._offset[z]))
+    return {"feasible": True, "min": min(out), "max": max(out)}
+
+
+def triples(ds, budget_s: float = 20.0):
+    """Every triple with structure no pair shows, strongest first.
+
+    Sweeps `third_levers` over the pairs, most-coupled first, until `budget_s` is
+    spent (C(n,2)·(n-2)·2 shadows — the cubic term). Each triple is reported once,
+    in the role assignment (which two form the facet, which one conditions it)
+    where the effect is largest. Only a COMPLETE sweep is cached.
+    """
+    cached = ds.cache.get("triples")
+    if cached is not None:
+        return cached
+    n = len(ds.axes)
+    pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
+    dep = ds.cache.get("dependence", {}).get("chrrt")
+    if dep and dep.get("dcor"):
+        D = dep["dcor"]
+        pairs.sort(key=lambda ij: -D[ij[0]][ij[1]])
+    best: dict[frozenset, dict] = {}
+    t0, done = time.perf_counter(), 0
+    for i, j in pairs:
+        if time.perf_counter() - t0 > budget_s:
+            break
+        x, y = ds.axes[i], ds.axes[j]
+        for e in _joint_levers(ds, x, y, n_dirs=24):
+            k = frozenset((x, y, e["axis"]))
+            if k not in best or e["joint"] > best[k]["joint"]:
+                best[k] = {"x": x, "y": y, "z": e["axis"], "side": e["side"],
+                           "threshold": e["threshold"], "joint": e["joint"],
+                           "total": e["total"]}
+        done += 1
+    items = sorted(best.values(), key=lambda e: -e["joint"])
+    out = {"triples": items, "complete": done == len(pairs),
+           "pairs_done": done, "pairs_total": len(pairs)}
+    if out["complete"]:
+        ds.cache["triples"] = out
+    return out
 
 
 def shadow_pairs(ds, budget_s: float = 25.0):
@@ -399,15 +1009,64 @@ def dependence(ds, sampler: str, n: int = _DEPENDENCE_N) -> dict:
     return result
 
 
-def flexibility(ds, constraints=None):
+_GEOM_SWEEP_MAX_AXES = 16   # C(16,2) shadows ~ 15 s, inside shadow_pairs' 25 s budget
+
+
+def geometric_coupling(ds):
+    """Coupling read off the exact FACETS instead of the sample cloud.
+
+    `1 - boxiness` per pair: the fraction of the rectangle of individually
+    possible combinations that is NOT jointly possible. The shadow's bounding box
+    IS the pair of exact per-axis feasible ranges (verified against
+    `flexibility`), so this is scale-free and comparable across pairs.
+
+    Deterministic and sample-free — but it answers a different question from
+    distance correlation, and the two disagree in both directions (Spearman 0.62
+    on v13). Geometry asks whether a combination is POSSIBLE, counting excluded
+    area; dCor asks how the designs actually DISTRIBUTE, weighting each
+    combination by how many complete designs realize it. Neither is the "true"
+    one: `DAC x biomass` is nearly a full box (rank 25 here) yet the second
+    strongest statistically, and `electrolysis x ccs_lump` is the reverse.
+
+    Free: it reads the shadows the build already computed — and ONLY those. It
+    never starts a sweep of its own: `/api/dependence` calls this on every
+    request, and a truncated sweep is not cached, so going through
+    `shadow_pairs` re-entered the 25 s budget each time on a 16+-axis polytope.
+
+    Returns None unless EVERY pair's facet is in the cache. A missing pair used
+    to be left at 0.0, and a cell reading 0 is a claim ("geometrically
+    independent"), not an absence of data — on a truncated sweep that was most of
+    the matrix. The metric is simply not offered until the facets exist (the
+    matrix fetches the pending ones singly, into this same cache).
+    """
+    n = len(ds.axes)
+    # A session rebuilt from its recipe (eviction, restart) has cold caches. Where
+    # the whole sweep fits its budget, run it — it completes and is cached, so
+    # this happens once. Past that size it would truncate, so don't start it.
+    if "shadow_pairs" not in ds.cache and n <= _GEOM_SWEEP_MAX_AXES:
+        shadow_pairs(ds)
+    shadows = ds.cache.get("shadow", {})
+    M = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            s_ = shadows.get((i, j)) or shadows.get((j, i))
+            if not s_ or s_.get("boxiness") is None:
+                return None
+            v = max(0.0, min(1.0, 1.0 - float(s_["boxiness"])))
+            M[i][j] = M[j][i] = v
+    return M
+
+
+def flexibility(ds, constraints=None, budget=None):
     """Exact remaining feasible [min, max] of every axis under the user's
     constraints (two LPs per axis), in physical units. The MGA 'how far can each
     lever still go' question, answered on the polytope rather than the sample."""
     cons = constraints or []
-    if not cons and ds.cache.get("flex_base") is not None:
+    pristine = not cons and not _budget_active(ds, budget)
+    if pristine and ds.cache.get("flex_base") is not None:
         return ds.cache["flex_base"]
 
-    A, b = _constrained_system(ds, cons)
+    A, b = _constrained_system(ds, cons, budget)
     # Feasibility only requires non-emptiness (the Chebyshev LP is infeasible iff
     # {Ax<=b} is empty). A zero radius just means no interior — e.g. an equality
     # pin min==max — which is perfectly valid here, unlike in generate() where
@@ -434,7 +1093,7 @@ def flexibility(ds, constraints=None):
             "max": hi * s + o if hi is not None else None,
         })
     result = {"feasible": True, "ranges": ranges}
-    if not cons:
+    if pristine:
         ds.cache["flex_base"] = result
     return result
 
@@ -474,17 +1133,12 @@ def extremes(ds, sampler: str):
     return out
 
 
-def generate(ds, sampler: str, n: int, constraints, seed: int = 42):
+def generate(ds, sampler: str, n: int, constraints, seed: int = 42, budget=None):
     """Return dict with feasibility + generated candidates (phys values) + their
     PCA projection in the base sampler's PCA space."""
     from sklearn.decomposition import PCA
 
-    A = ds.A.copy()
-    b = ds.b.copy()
-    rows, bnds = build_constraints(ds, constraints)
-    if rows:
-        A = np.vstack([A, np.array(rows)])
-        b = np.concatenate([b, np.array(bnds)])
+    A, b = _constrained_system(ds, constraints, budget)
 
     x0, radius = chebyshev_center(A, b)
     if x0 is None or radius < 1e-7:
@@ -499,7 +1153,7 @@ def generate(ds, sampler: str, n: int, constraints, seed: int = 42):
     model = PCA(n_components=2, random_state=42).fit(base)
     pts = model.transform(samp[:, ds.tech_idx])
 
-    return {
+    out = {
         "feasible": True,
         "n": int(samp.shape[0]),
         "points": pts.astype(float).tolist(),
@@ -507,6 +1161,13 @@ def generate(ds, sampler: str, n: int, constraints, seed: int = 42):
         "fields": ds.axes,
         "radius": float(radius),
     }
+    # Cost rides along exactly as it does for the base cloud (`/api/samples`), so a
+    # candidate has a hover cost and can be re-tested against a budget that is
+    # tightened AFTER it was generated.
+    if ds.has_cost:
+        out["cost"] = ds.cost_phys(samp).astype(float).tolist()
+        out["cost_premium"] = ds.cost_norm(samp).astype(float).tolist()
+    return out
 
 
 # ---- marginals inside the projection onto the shown axes -------------------
@@ -561,7 +1222,7 @@ def _projection_chord(A, b, idx, y, d):
 
 
 def projected_marginals(ds, axes, n: int = 1200, seed: int = 42,
-                        burn: int = 40, thin: int = 2):
+                        burn: int = 40, thin: int = 2, budget=None):
     """Uniform sample of pi_S(P) restricted to `axes`, in PHYSICAL units.
 
     Cached per axis SET (order-independent): the caller re-asks on every toggle,
@@ -580,15 +1241,35 @@ def projected_marginals(ds, axes, n: int = 1200, seed: int = 42,
     # here for direct API/`/docs` callers.
     if k == len(ds.axes):
         vals = ds.get_samples(None, "phys")[:, idx]
-        if len(vals) > _BASE_CLOUD_CAP:
-            pick = np.random.default_rng(seed).choice(
-                len(vals), _BASE_CLOUD_CAP, replace=False)
-            vals = vals[np.sort(pick)]
-        return {"axes": names, "values": vals.tolist(), "n": int(len(vals)),
-                "method": "base_cloud"}
+        enough = True
+        if _budget_active(ds, budget):
+            # pi_S(P) == P still holds, but P is the BUDGETED body now and the
+            # cloud was drawn from the full one. Rejection-filtering a uniform
+            # sample of a superset IS uniform on the subset, so keeping only the
+            # affordable rows stays exact and costs nothing — but only while
+            # enough of them survive. A tight ceiling empties the CLOUD long
+            # before it empties the BODY (the optimum is a single point no sample
+            # lands on), and returning those few rows — or none — would answer
+            # "no distribution" for a perfectly non-empty body, purely because
+            # the caller asked for every axis instead of a subset. Below the
+            # threshold fall through to hit-and-run on the budgeted body, which
+            # is what the subset branch below has always done.
+            vals = vals[ds.sample_cost("norm") <= float(budget) + 1e-12]
+            enough = len(vals) >= n
+        if enough:
+            if len(vals) > _BASE_CLOUD_CAP:
+                pick = np.random.default_rng(seed).choice(
+                    len(vals), _BASE_CLOUD_CAP, replace=False)
+                vals = vals[np.sort(pick)]
+            return {"axes": names, "values": vals.tolist(), "n": int(len(vals)),
+                    "method": "base_cloud"}
 
     cache = _slot(ds, "proj_marginals", {})
-    key = (tuple(sorted(idx)), int(n), int(seed))
+    # the budget is part of the key: a tighter ceiling is a different body, and
+    # serving the roomier sample under the same axis set would draw the wrong
+    # distribution under the right label
+    key = (tuple(sorted(idx)), int(n), int(seed),
+           round(float(budget), 6) if _budget_active(ds, budget) else None)
     if key in cache:
         hit = cache[key]
         order = [hit["axes"].index(a) for a in names]
@@ -596,7 +1277,7 @@ def projected_marginals(ds, axes, n: int = 1200, seed: int = 42,
         return {"axes": names, "values": vals.tolist(), "n": hit["n"],
                 "method": hit["method"]}
 
-    A, b = ds.A, ds.b
+    A, b = _constrained_system(ds, [], budget)
     x0, radius = chebyshev_center(A, b)
     if x0 is None or radius <= 0:
         return {"axes": names, "values": [], "n": 0, "method": "degenerate"}

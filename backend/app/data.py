@@ -127,11 +127,27 @@ class Dataset:
         b10 = np.asarray(poly["b"], dtype=float)
         self.A, self.b = _eliminate(A10, b10, cost_col)     # (~219, 9)
         keep = [i for i in range(A10.shape[1]) if i != cost_col]
+
+        # ---- cost: kept as a derived readout, never as a 10th axis ----------
+        # Cost enters the file as an EPIGRAPH variable, so the rows with a
+        # negative cost coefficient read `a_r·x - k_r·t <= b_r`, i.e.
+        # `t >= (a_r·x - b_r)/k_r`. Their upper envelope is the *cheapest
+        # realization* of a mix, and the projection above kept only the
+        # affordability test (`envelope <= 1`) while dropping the value. Keeping
+        # the pieces gives the value back for one matmul — no LP, no new sample.
+        # `t` is normalized: 0 = c*, 1 = (1+epsilon)*c*.
+        env = np.where(A10[:, cost_col] < -1e-12)[0]
+        self._cost_A = A10[np.ix_(env, keep)]      # (r, 9), NORMALIZED coords
+        self._cost_k = -A10[env, cost_col]         # (r,), all > 0
+        self._cost_b = b10[env]                    # (r,)
         self.X = (np.asarray(poly["X"], dtype=float)[:, keep]
                   if "X" in _keys(poly) else np.empty((0, len(self.axes))))
 
         self.c_star = float(np.asarray(poly["c_star"])) if "c_star" in _keys(poly) else float("nan")
         self.epsilon = float(np.asarray(poly["epsilon"])) if "epsilon" in _keys(poly) else 0.1
+        # A polytope with no epigraph rows (or no c*) still loads — it just can't
+        # price anything, and every cost surface switches itself off.
+        self.has_cost = bool(len(env)) and np.isfinite(self.c_star)
 
         # Physical unit per technology axis, straight from the file (the producer
         # ships `units`, aligned with name_list). Without this the UI shows bare
@@ -206,6 +222,11 @@ class Dataset:
 
         self._norm = S
         self._phys = S * self._scale + self._offset
+        # Every design's cheapest realization, computed once at build (a 20k x 66
+        # matmul, ~2 ms). This is what makes colour-by-cost, the hover readout and
+        # the budget filter free at the front end.
+        self._cost = (self.cost_norm(self._norm) if self.has_cost
+                      else np.zeros(len(self._norm)))
 
     @property
     def n_samples(self) -> int:
@@ -215,6 +236,36 @@ class Dataset:
     def optimum_norm_tech(self) -> np.ndarray:
         """Optimum in normalized technology space (9,) — input to projections."""
         return self.optimum_norm
+
+    # ---- cost readout ----------------------------------------------------
+    def cost_norm(self, x_norm) -> np.ndarray:
+        """Cheapest realization of each mix, on the epsilon band: 0 = c*, 1 =
+        (1+epsilon)*c*. Convex piecewise-linear, so this is a max over the
+        envelope pieces — exact, and vectorized over rows."""
+        X = np.atleast_2d(np.asarray(x_norm, dtype=float))
+        t = ((X @ self._cost_A.T - self._cost_b) / self._cost_k).max(axis=1)
+        # a feasible mix always lands in [0, 1]; the clip only removes float noise
+        return np.clip(t, 0.0, 1.0)
+
+    def cost_phys(self, x_norm) -> np.ndarray:
+        """Same, in the file's cost unit (MEur)."""
+        return self.c_star * (1.0 + self.epsilon * self.cost_norm(x_norm))
+
+    def sample_cost(self, space: str = "phys") -> np.ndarray:
+        """Per-design cost of the cloud: normalized premium, or physical."""
+        return (self.c_star * (1.0 + self.epsilon * self._cost) if space == "phys"
+                else self._cost)
+
+    def budget_rows(self, premium: float):
+        """Halfspaces for `cheapest realization <= premium` (premium on the same
+        0..1 band). Each envelope piece `a_r·x - k_r·t <= b_r` with `t <= premium`
+        becomes `a_r·x <= b_r + k_r*premium` — still linear, so the near-optimal
+        body stays a polytope and every LP downstream keeps working.
+
+        Only a CEILING is representable this way. `cost >= premium` is the
+        complement of a convex sublevel set and is not a polytope — callers must
+        never offer it."""
+        return self._cost_A, self._cost_b + self._cost_k * float(premium)
 
     def get_samples(self, sampler: str | None = None, space: str = "phys") -> np.ndarray:
         """9-D technology samples. `sampler` is ignored (single sampler now)."""
@@ -289,6 +340,15 @@ def list_polytopes() -> list[dict]:
         except Exception:  # noqa: BLE001 — skip unreadable/invalid files
             continue
         out.append({"id": p.stem, "name": friendly_name(p.stem), "n_axes": int(n_axes)})
+    # Mark the one an id-less request resolves to, so the landing page can
+    # preselect the real dataset instead of whichever stem sorts first (the demo
+    # sorts first on purpose — see `_resolve`).
+    try:
+        default_stem = _resolve(DATA_DIR, "polytope", exclude="samples").stem
+    except FileNotFoundError:
+        default_stem = None
+    for d in out:
+        d["default"] = d["id"] == default_stem
     return out
 
 

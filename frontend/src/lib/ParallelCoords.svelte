@@ -26,6 +26,7 @@
     marginalValues = null,
     marginalBusy = false,
     theme = "dark",
+    hotAxes = [],
     onbrush,
   }: {
     fields: string[];
@@ -88,6 +89,9 @@
     /** a canvas holds baked pixels, so it must be told to repaint — CSS alone
      *  cannot restyle it. Also selects the mark ramp. */
     theme?: "dark" | "light";
+    /** axis names to emphasise (the pair under the cursor in the Coupling
+     *  matrix), so a cell can be traced back to its two rows */
+    hotAxes?: string[];
     onbrush?: (
       rows: number[] | null,
       constraints: { axis: string; min: number; max: number }[],
@@ -328,9 +332,28 @@
     applyBrushes();
   }
 
+  /** Set several rows' brushes at once, replacing whatever was there (restoring
+   *  a shared link). Axes this view does not show are ignored. */
+  export function setBrushes(list: { axis: string; min: number; max: number }[]) {
+    const next = fields.map(() => null) as ([number, number] | null)[];
+    for (const c of list) {
+      const a = fields.indexOf(c.axis);
+      if (a >= 0) next[a] = [Math.min(c.min, c.max), Math.max(c.min, c.max)];
+    }
+    brushes = next;
+    applyBrushes(next);
+  }
+  /** Re-emit the current brushes against the current `values`. Row indices are
+   *  only meaningful for the array they were computed on, so the host calls this
+   *  when it swaps the cloud under a standing brush. */
+  export function reapply() { applyBrushes(); }
+
+  // a true zero prints as "0": nine rows all starting "0.00" read as measured
+  // values rather than as the floor they are (LP dust like -1e-12 included)
   const fmt = (v: number) =>
     Math.abs(v) >= 1000 ? v.toLocaleString(undefined, { maximumFractionDigits: 0 })
-    : Math.abs(v) >= 1 ? v.toFixed(0) : v.toFixed(2);
+    : Math.abs(v) >= 1 ? v.toFixed(0)
+    : Math.abs(v) < 5e-3 ? "0" : v.toFixed(2);
 
   onMount(() => {
     measure();
@@ -387,7 +410,12 @@
       const [dlo, dhi] = scale.domain();
       const span = dhi - dlo || 1;
       const counts = new Array(VBINS).fill(0);
+      // the empirical support, tracked while binning: the violin must not claim
+      // one pixel of axis the data does not actually reach
+      let vmin = Infinity, vmax = -Infinity;
       const add = (v: number) => {
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
         let bin = Math.floor(((v - dlo) / span) * VBINS);
         if (bin < 0) bin = 0; else if (bin >= VBINS) bin = VBINS - 1;
         counts[bin]++;
@@ -401,13 +429,29 @@
       const y = yp[a];
       // rotated: bins run along X, density becomes thickness in Y
       const xOf = (i: number) => scale(dlo + ((i + 0.5) / VBINS) * span);
+
+      // ---- draw ONLY over the occupied bins, clamped to the support ---------
+      // This used to run 0..VBINS-1 over the whole axis, so every empty bin
+      // contributed a zero-thickness vertex: the polygon degenerated into a
+      // hairline that ran out to both ends of the row, and a brushed subset
+      // looked like it "bled" past its own — and past the exact amber band's —
+      // limits. Two separate overshoots are fixed here: the empty bins (skipped)
+      // and the half-bin one (vertices sit at bin CENTRES, so the last one lands
+      // up to half a bin beyond the largest value — hence the clamp).
+      let first = 0;
+      while (first < VBINS && counts[first] === 0) first++;
+      if (first === VBINS) continue;          // nothing in this axis at all
+      let last = VBINS - 1;
+      while (last > first && counts[last] === 0) last--;
+      const xLo = scale(vmin), xHi = scale(vmax);
+      const clamp = (x: number) => Math.min(Math.max(x, xLo), xHi);
       ctx.beginPath();
-      for (let i = 0; i < VBINS; i++) {
-        const hh = (sm[i] / maxC) * halfMax;
-        if (i === 0) ctx.moveTo(xOf(i), y + hh);
-        else ctx.lineTo(xOf(i), y + hh);
-      }
-      for (let i = VBINS - 1; i >= 0; i--) ctx.lineTo(xOf(i), y - (sm[i] / maxC) * halfMax);
+      ctx.moveTo(xLo, y);                     // taper to zero at the true minimum
+      for (let i = first; i <= last; i++)
+        ctx.lineTo(clamp(xOf(i)), y + (sm[i] / maxC) * halfMax);
+      ctx.lineTo(xHi, y);                     // ...and at the true maximum
+      for (let i = last; i >= first; i--)
+        ctx.lineTo(clamp(xOf(i)), y - (sm[i] / maxC) * halfMax);
       ctx.closePath();
       ctx.fillStyle = fill;
       ctx.fill();
@@ -607,7 +651,7 @@
              axis head they collided) and the pair is CENTRED on the band, so the
              gutter reads as belonging to the band beside it rather than to the
              clear air above it. -->
-        <text class="axis-name" x={M.left - 8} y={y - 1}>
+        <text class="axis-name" class:hot={hotAxes.includes(f)} x={M.left - 8} y={y - 1}>
           {short(f)}<title>{f}{units[f] ? ` · ${shortUnit(units[f])}` : ""} — drag to filter, click to clear</title>
         </text>
         {#if !flexFeasible}
@@ -666,7 +710,9 @@
 <style>
   .pc { position: relative; width: 100%; height: 100%; min-height: 0; }
   .layer { position: absolute; inset: 0; width: 100%; height: 100%; }
-  svg { overflow: visible; cursor: crosshair; }
+  /* no text selection: a brush is a drag, and dragging across the row labels
+     and numbers used to leave them highlighted */
+  svg { overflow: visible; cursor: crosshair; user-select: none; -webkit-user-select: none; }
   .axis { stroke: var(--axis-line); stroke-width: 1; }
   /* rows are horizontal, so the gutter text is right-aligned against the plot */
   .axis-name {
@@ -674,6 +720,7 @@
     cursor: pointer;
   }
   .axis-name:hover { text-decoration: underline; }
+  .axis-name.hot { fill: var(--fg); text-decoration: underline; }
   .tick, .flex-val {
     font-size: 9px; dominant-baseline: hanging; font-variant-numeric: tabular-nums;
   }

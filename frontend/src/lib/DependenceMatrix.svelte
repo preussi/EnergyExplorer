@@ -1,7 +1,7 @@
 <script lang="ts">
   import { cellColor, heatGradient } from "./colors";
   import { flipGaps, getShadow, type CornerGaps, type Dependence,
-           type DependenceMetric, type FacetCategory, type ShadowPair } from "./api";
+           type DependenceMetric, type FacetCategory, type ShadowPair, type Triple } from "./api";
   import { CAT, CATEGORIES, DASHED, classifyFacet, GAP_EPS_DEFAULT } from "./facets";
   import { clusterOrder } from "./cluster";
 
@@ -20,8 +20,13 @@
     metric = "dcor",
     showShapes = true,
     gapEps = GAP_EPS_DEFAULT,
+    activePair = null,
+    triples = null,
+    activeThird = null,
+    ontriple,
     onpair,
     onmetric,
+    onhoverpair,
   }: {
     dep?: Dependence | null;
     /** every pair with its polygon + gaps, from ONE request */
@@ -32,7 +37,18 @@
     /** materiality threshold on the corner gaps — a live control, because the
      *  classification is arithmetic over cached gaps (see facets.ts) */
     gapEps?: number;
+    /** the pair whose facet is docked beside the matrix — both of its cells
+     *  stay outlined, so the open facet can be traced back to where it came from */
+    activePair?: { x: string; y: string } | null;
+    /** three-way structure no cell of a pairwise matrix can show: null while the
+     *  (lazy, cubic) sweep is still running */
+    triples?: Triple[] | null;
+    activeThird?: string | null;
+    ontriple?: (t: Triple) => void;
     onpair?: (x: string, y: string) => void;
+    /** the pair under the cursor (or null), so the host can light up the two
+     *  matching Profiles rows */
+    onhoverpair?: (pair: string[] | null) => void;
     onmetric?: (m: DependenceMetric) => void;
   } = $props();
 
@@ -49,10 +65,27 @@
 
   const LABELS: Record<DependenceMetric, string> = {
     dcor: "distance correlation", mi: "mutual information", pearson: "Pearson",
+    geom: "excluded area (exact)",
+  };
+  // What each metric is measured ON — the geometric one is a different KIND of
+  // claim, not a different estimator, so the toggle says so on hover.
+  const METRIC_HINT: Record<DependenceMetric, string> = {
+    dcor: "measured on the sampled cloud · 0 iff independent, catches nonlinear coupling",
+    mi: "measured on the sampled cloud · k-NN estimate in nats, unbounded",
+    pearson: "measured on the sampled cloud · linear baseline, near-useless here",
+    geom: "computed from the exact facets, no sampling · the share of the two axes' "
+        + "possible combinations that is ruled out. Deterministic, and a different "
+        + "question from the other three: it asks what is POSSIBLE, they ask how the "
+        + "designs are DISTRIBUTED.",
   };
 
   const rawAxes = $derived(dep?.axes ?? []);
-  const rawMatrix = $derived<number[][]>(dep ? dep[metric] : []);
+  // `geom` is absent on an older backend, and null when the facet sweep was
+  // truncated — in both cases the button simply is not offered.
+  const metricsAvailable = $derived<DependenceMetric[]>(
+    dep?.geom ? ["dcor", "mi", "pearson", "geom"] : ["dcor", "mi", "pearson"],
+  );
+  const rawMatrix = $derived<number[][]>(dep ? (dep[metric] ?? dep.dcor) : []);
   // dependence "strength" used for the color ramp / ordering (Pearson uses magnitude)
   const strength = (v: number) => (metric === "pearson" ? Math.abs(v) : v);
 
@@ -76,7 +109,24 @@
       ? (v < 0 ? "-1" : "1")
       : v.toFixed(2).replace(/^0/, "").replace(/^-0/, "-");
 
+  // Only triples whose three axes are all shown, and only the ones that matter:
+  // below ~5% the effect is within what a 24-direction polygon can resolve.
+  const TRIPLE_MIN = 0.05, TRIPLE_SHOWN = 5;
+  const shownTriples = $derived.by(() => {
+    if (!triples) return null;
+    const on = new Set(rawAxes);
+    return triples.filter((t) => t.joint >= TRIPLE_MIN && on.has(t.x) && on.has(t.y) && on.has(t.z));
+  });
+  const tripleOpen = (t: Triple) => isOpen(t.x, t.y) && activeThird === t.z;
+
   let hover = $state<{ i: number; j: number } | null>(null);
+  function setHover(h: { i: number; j: number } | null) {
+    hover = h;
+    onhoverpair?.(h && h.i !== h.j ? [axes[h.i], axes[h.j]] : null);
+  }
+  const isOpen = (a: string, b: string) =>
+    !!activePair && ((activePair.x === a && activePair.y === b)
+                  || (activePair.x === b && activePair.y === a));
 
   // ---- heatmap geometry ----
   // GUT is the label gutter on the left/top. The SAME gutter is added on the right
@@ -210,8 +260,9 @@
         <span class="muted small">{scaleMax.toFixed(2)}</span>
       </span>
       <span class="metric-toggle">
-        {#each ["dcor", "mi", "pearson"] as m}
-          <button class:active={metric === m} onclick={() => onmetric?.(m as DependenceMetric)}>{m}</button>
+        {#each metricsAvailable as m}
+          <button class:active={metric === m} title={METRIC_HINT[m]}
+                  onclick={() => onmetric?.(m)}>{m}</button>
         {/each}
       </span>
     </div>
@@ -220,9 +271,9 @@
       <svg class="heat" viewBox="0 0 {size} {size}" preserveAspectRatio="xMidYMid meet">
         {#each axes as a, i}
           <!-- column labels (top, rotated) -->
-          <text class="lab" x={cx(i) + 17} y={GUT - 8} transform="rotate(-45 {cx(i) + 17} {GUT - 8})">{short(a)}</text>
+          <text class="lab" class:hot={hover?.j === i} x={cx(i) + 17} y={GUT - 8} transform="rotate(-45 {cx(i) + 17} {GUT - 8})">{short(a)}</text>
           <!-- row labels -->
-          <text class="lab row" x={GUT - 6} y={cx(i) + 21}>{short(a)}</text>
+          <text class="lab row" class:hot={hover?.i === i} x={GUT - 6} y={cx(i) + 21}>{short(a)}</text>
         {/each}
         {#each axes as _a, i}
           {#each axes as _b, j}
@@ -232,6 +283,7 @@
             <rect
               x={cx(j)} y={cx(i)} width={CELL - 1} height={CELL - 1} rx="3"
               class="cell" class:diag={isDiag} class:hot={hover && hover.i === i && hover.j === j}
+              class:open={!isDiag && isOpen(axes[i], axes[j])}
               fill={isDiag ? "var(--s-03)"
                 : isUpper ? (showShapes ? CAT[shapeOf(axes[j], axes[i]).category].color + "1f"
                                         : "var(--s-02)")
@@ -240,8 +292,8 @@
                 && shapeOf(axes[j], axes[i]).category !== focusCat}
               role="button" tabindex="-1"
               aria-label="{short(axes[i])} vs {short(axes[j])}"
-              onpointerenter={() => (hover = { i, j })}
-              onpointerleave={() => (hover = null)}
+              onpointerenter={() => setHover({ i, j })}
+              onpointerleave={() => setHover(null)}
               onclick={() => !isDiag && onpair?.(axes[j], axes[i])}
             ></rect>
             {#if isDiag}
@@ -293,6 +345,30 @@
         {/each}
       </div>
       {/if}
+
+      <!-- Three-way structure. A matrix is pairs by construction, so this cannot be
+           a cell: it is a ranked list, and each entry opens the facet it lives in
+           with the third lever contoured over it. FIXED height — it fills in
+           after the tool opens (the sweep is lazy), and must not move the matrix. -->
+      <div class="triples" role="group" aria-label="three-way dependencies">
+        <span class="tri-lead" title="pairs of levers that a THIRD one reshapes: holding it high (or low) removes combinations of the pair that each of the two would still allow on its own. No cell of the matrix can show this. The % is the share of such combinations removed.">three-way</span>
+        {#if shownTriples === null}
+          <span class="muted">looking for constraints that bind three levers at once…</span>
+        {:else if !shownTriples.length}
+          <span class="muted">none above {TRIPLE_MIN * 100}% — the pairs tell the whole story here</span>
+        {:else}
+          {#each shownTriples.slice(0, TRIPLE_SHOWN) as t}
+            <button class="tri" class:on={tripleOpen(t)}
+                    title="holding {short(t.z)} {t.side} removes {(t.joint * 100).toFixed(0)}% of the {short(t.x)} × {short(t.y)} combinations that each of the two would still allow on its own — click to see it"
+                    onpointerenter={() => onhoverpair?.([t.x, t.y, t.z])}
+                    onpointerleave={() => onhoverpair?.(null)}
+                    onclick={() => ontriple?.(t)}>
+              {short(t.x)} × {short(t.y)} <span class="tri-z">| {short(t.z)} {t.side === "high" ? "↑" : "↓"}</span>
+              <span class="key-n">{(t.joint * 100).toFixed(0)}%</span>
+            </button>
+          {/each}
+        {/if}
+      </div>
 
       {#if explain}
         <div class="explain">
@@ -357,6 +433,7 @@
      gap let neighbouring cell fills bleed into each other. */
   .cell { stroke: var(--panel); stroke-width: 1; cursor: pointer; }
   .cell.diag { cursor: default; }
+  .cell.open { stroke: var(--accent); stroke-width: 2; }
   .cell.hot { stroke: var(--tick); stroke-width: 2; }
   /* Literals, not theme tokens: these sit ON a viridis cell whose colour no
      longer depends on the theme, so the readable ink does not either. White is
@@ -376,6 +453,24 @@
     margin-top: 6px; font-size: 10.5px;
   }
   .hint-lead { color: var(--muted); }
+  .triples {
+    /* wrap + a one-line height: a chip that does not fit drops out whole rather
+       than being cut mid-word (the matrix is half-width when a facet is docked) */
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px;
+    height: 20px; overflow: hidden; white-space: nowrap; font-size: 10.5px;
+  }
+  .tri-lead {
+    flex: none; font-size: 9px; letter-spacing: 0.1em; text-transform: uppercase;
+    color: var(--muted); cursor: help; margin-right: 2px;
+  }
+  .tri {
+    flex: none; display: inline-flex; align-items: center; gap: 5px;
+    padding: 1px 8px; border-radius: 999px; font-size: 10.5px; cursor: pointer;
+    background: var(--s-03); border: 1px solid var(--s-09); color: var(--fg);
+  }
+  .tri:hover { border-color: var(--limit); }
+  .tri.on { border-color: var(--limit); background: color-mix(in srgb, var(--limit) 18%, transparent); }
+  .tri-z { color: var(--limit); }
   .key {
     display: inline-flex; align-items: center; gap: 5px;
     padding: 1px 7px 1px 5px; border-radius: 999px; font-size: 10.5px;
@@ -410,6 +505,7 @@
   /* sized to fit GUT (48): the longest short label is "wind-off" ≈ 40px at 9.5 */
   .lab { fill: var(--muted); font-size: 9.5px; }
   .lab.row { text-anchor: end; }
+  .lab.hot { fill: var(--fg); font-weight: 600; }
   /* FIXED height + no wrapping. The hover text is longer than the idle text, and
      any reflow here changes .heat's flex height, which visibly shifts the matrix
      as you move across cells. */

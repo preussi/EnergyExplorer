@@ -31,7 +31,8 @@
         datasets = r.datasets;
         if (r.max_axes) maxAxes = r.max_axes;
         if (r.warn_axes) warnAxes = r.warn_axes;
-        if (datasets.length) sel = datasets[0].id;
+        // the real dataset, not whichever stem sorts first (the demo does)
+        if (datasets.length) sel = (datasets.find((d) => d.default) ?? datasets[0]).id;
       })
       .catch((e) => (err = (e as Error).message));
   });

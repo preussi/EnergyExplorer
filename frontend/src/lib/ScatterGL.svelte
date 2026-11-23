@@ -2,7 +2,8 @@
   import { onMount } from "svelte";
   import createScatterplot from "regl-scatterplot";
   import { scaleLinear } from "d3-scale";
-  import { contourDensity } from "d3-contour";
+  import { densityBands, gridTransform } from "./density";
+  import type { DensityGrid } from "./api";
   import { palette, ramp, themeToken } from "./colors";
 
   export interface PinMarker {
@@ -45,6 +46,13 @@
     onpin,
     onspoke,
     onmarkerdrag,
+    frame = null,
+    outlines = [],
+    onring,
+    display = "points",
+    densityGrid = null,
+    visible = null,
+    onprobe,
   }: {
     points: number[][];
     color: number[];
@@ -80,7 +88,42 @@
     onpin?: (index: number) => void;
     onspoke?: (key: string) => void;
     onmarkerdrag?: (kind: string, id: number, dataX: number, dataY: number) => void;
+    /** the body's exact outline in point coordinates. It joins the normalizers'
+     *  extent: the samples thin out before the boundary, so framing on the points
+     *  alone would clip the very edge this is here to show. */
+    frame?: number[][] | null;
+    /** exact polygons drawn over the cloud, in point coordinates:
+     *   coast  — the whole near-optimal body under this projection
+     *   ring   — what is reachable within a cost ceiling (clickable label)
+     *   region — the body under the user's current constraints */
+    outlines?: { key: string; kind: "coast" | "ring" | "region"; poly: number[][];
+                 label?: string; level?: number; active?: boolean }[];
+    onring?: (level: number) => void;
+    /** "density": the cloud is drawn as filled density bands and the individual
+     *  dots are hidden; a click asks for a design at that position (`onprobe`).
+     *  "points": the classic scatter — hover, click-to-pin, lasso. */
+    display?: "density" | "points";
+    /** the density of designs on a grid, in point coordinates — estimated on the
+     *  server from hit-and-run chords inside the body being asked about, NOT
+     *  from `points` (see generate.density_grid). null = nothing to draw yet. */
+    densityGrid?: DensityGrid | null;
+    /** rows to draw at all in "points" mode (null = every row). Rows a budget
+     *  rules out are REMOVED, not dimmed: a dimmed dot inside the budget outline
+     *  reads as a design within budget, and almost none of them are. */
+    visible?: number[] | null;
+    /** a click on empty map space in density mode, in point coordinates */
+    onprobe?: (x: number, y: number) => void;
   } = $props();
+
+  const uid = Math.random().toString(36).slice(2, 8);
+
+
+  let outlinePx = $state<{ key: string; kind: string; d: string; label?: string;
+    level?: number; active?: boolean; lx: number; ly: number }[]>([]);
+  // the density is clipped to the exact outline of whatever is being asked: a KDE
+  // smears past the edge by its bandwidth, and ink outside the boundary is a lie
+  const clipD = $derived(
+    (outlinePx.find((o) => o.kind === "region") ?? outlinePx.find((o) => o.kind === "coast"))?.d ?? null);
 
   let container: HTMLDivElement;
   let canvas: HTMLCanvasElement;
@@ -119,7 +162,6 @@
   // (for drag-to-rotate in star mode)
   let bx0 = 0, bx1 = 1, by0 = 0, by1 = 1;
 
-  const CONTOUR_GRID = 512;
 
   // Recompute the data->clip normalizers synchronously (shared by point upload,
   // overlay positioning and contour computation — whichever runs first).
@@ -132,6 +174,10 @@
     if (optimum) {
       minX = Math.min(minX, optimum[0]); maxX = Math.max(maxX, optimum[0]);
       minY = Math.min(minY, optimum[1]); maxY = Math.max(maxY, optimum[1]);
+    }
+    for (const q of frame ?? []) {
+      minX = Math.min(minX, q[0]); maxX = Math.max(maxX, q[0]);
+      minY = Math.min(minY, q[1]); maxY = Math.max(maxY, q[1]);
     }
     // Map the data into the VISIBLE sub-rectangle of the canvas rather than the
     // whole of it (see the `inset` prop). cOff is the visible centre in clip
@@ -259,59 +305,85 @@
       });
     } else arrowPx = [];
 
+    outlinePx = outlines.filter((o) => o.poly.length >= 3).map((o) => {
+      const pts = o.poly.map((q) => [px(q[0]), py(q[1])] as [number, number]);
+      // label at the topmost vertex: the contours are nested, so their tops
+      // stack in order instead of landing on one another
+      let top = pts[0];
+      for (const q of pts) if (q[1] < top[1]) top = q;
+      return {
+        key: o.key, kind: o.kind, label: o.label, level: o.level, active: o.active,
+        d: "M" + pts.map((q) => `${q[0].toFixed(1)},${q[1].toFixed(1)}`).join("L") + "Z",
+        lx: top[0], ly: top[1],
+      };
+    });
+
     if (path) {
       const x1 = px(path.a[0]), y1 = py(path.a[1]);
       const x2 = px(path.b[0]), y2 = py(path.b[1]);
       pathPx = { x1, y1, x2, y2, mx: x1 + (x2 - x1) * path.t, my: y1 + (y2 - y1) * path.t };
     } else pathPx = null;
 
-    // contours are computed once in a fixed virtual grid; map grid->screen here
-    const a = (xs(1) - xs(-1)) / CONTOUR_GRID;
-    const d = (ys(1) - ys(-1)) / CONTOUR_GRID;
-    contourTf = `matrix(${a},0,0,${d},${xs(-1)},${ys(-1)})`;
+    // the bands are in grid units; one affine map puts them on screen
+    contourTf = densityGrid ? gridTransform(densityGrid, px, py) : "";
   }
 
   // density contours over the projected points ("option topography")
   function computeContours() {
-    if (!showDensity || !points.length) { contourPaths = []; return; }
-    updateNormalizers();
-    const S = CONTOUR_GRID;
-    const data: [number, number][] = points.map((p) => [
-      ((nx(p[0]) + 1) / 2) * S,
-      ((ny(p[1]) + 1) / 2) * S,
-    ]);
-    const gen = contourDensity<[number, number]>()
-      .x((d) => d[0]).y((d) => d[1])
-      .size([S, S]).bandwidth(14).thresholds(10);
-    const cs = gen(data);
-    contourPaths = cs.map((c, i) => ({
-      d: c.coordinates
-        .map((poly) =>
-          poly.map((ring) => "M" + ring.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join("L") + "Z").join(""),
-        )
-        .join(""),
-      o: 0.12 + 0.55 * (i / Math.max(1, cs.length - 1)),
-    }));
+    contourPaths = showDensity
+      ? densityBands(densityGrid).map((b) => ({ d: b.d, o: 0.25 + 0.5 * b.level }))
+      : [];
+    positionOverlays();
   }
 
+  // ONE draw at a time. regl-scatterplot drops a draw() issued while another is
+  // in flight ("Ignoring draw call…"), and several effects ask for one in the
+  // same flush (mount, data, theme, resize) — so the last request could be the
+  // one that was dropped, leaving stale points on screen. A request made mid-draw
+  // is remembered and run once the current one settles.
+  let drawing = false, drawQueued = false;
   async function redraw() {
     if (!scatter) return;
-    if (!points.length) {
-      // e.g. star mode before the normalized samples arrive: show nothing
-      // rather than the previous projection's stale points
-      await scatter.clearPoints();
-      positionOverlays();
-      return;
+    if (drawing) { drawQueued = true; return; }
+    drawing = true;
+    try {
+      if (!points.length) {
+        // e.g. star mode before the normalized samples arrive: show nothing
+        // rather than the previous projection's stale points
+        await scatter.clearPoints();
+      } else {
+        await scatter.set({
+          colorBy: "valueA",
+          pointColor: categorical ? palette() : ramp(),
+          pointColorActive: categorical ? palette() : ramp(),
+          pointColorHover: categorical ? palette() : ramp(),
+          zDataType: categorical ? "categorical" : "continuous",
+        });
+        await scatter.draw(buildPoints());
+      }
+    } catch (e) {
+      console.warn("scatter draw failed:", e);
+    } finally {
+      drawing = false;
     }
-    await scatter.set({
-      colorBy: "valueA",
-      pointColor: categorical ? palette() : ramp(),
-      pointColorActive: categorical ? palette() : ramp(),
-      pointColorHover: categorical ? palette() : ramp(),
-      zDataType: categorical ? "categorical" : "continuous",
-    });
-    await scatter.draw(buildPoints());
+    if (!scatter) return;
+    // a draw replaces the points and with them the library's own selection
+    applySelection();
     positionOverlays();
+    if (drawQueued) { drawQueued = false; redraw(); }
+  }
+
+  // Push the `selected` prop into the scatter. ALWAYS a copy: regl-scatterplot
+  // keeps the array it is handed and empties it in place, and the caller's array
+  // is live app state — passing it through drained the selection to zero the
+  // moment the Map mounted, while the brush that produced it stayed on screen.
+  function applySelection() {
+    if (!scatter || drawing) return;
+    if (visible) scatter.filter(Array.from(visible), { preventEvent: true });
+    else scatter.unfilter({ preventEvent: true });
+    if (display === "density") { scatter.deselect({ preventEvent: true }); return; }
+    if (selected && selected.length) scatter.select(Array.from(selected), { preventEvent: true });
+    else scatter.deselect({ preventEvent: true });
   }
 
   export function reset() {
@@ -400,7 +472,13 @@
       width: "auto",
       height: "auto",
       pointSize: 3,
-      pointSizeSelected: 2,
+      // A selection here is usually THOUSANDS of designs (a brushed band, the
+      // affordable set), not a handful of picked points. The library's default
+      // treatment — bigger, with a halo ring — fuses that many into one solid
+      // blob. Same size, no ring: the selection reads by staying lit while the
+      // rest recedes (opacityInactiveScale).
+      pointSizeSelected: 0,
+      pointOutlineWidth: 0,
       opacity: 0.4,
       backgroundColor: [0, 0, 0, 0],
       xScale,
@@ -409,19 +487,30 @@
       opacityInactiveScale: 0.12,
       lassoColor: themeToken("--accent", "#2dd4bf"),
     });
-    scatter.subscribe("pointOver", (i: number) => onhover?.(i));
+    // in density mode the dots are hidden, so they must not answer the cursor
+    scatter.subscribe("pointOver", (i: number) => { if (display === "points") onhover?.(i); });
     scatter.subscribe("pointOut", () => onhover?.(null));
     scatter.subscribe("view", positionOverlays);
     scatter.subscribe("select", ({ points: pts }: { points: number[] }) => {
+      if (drawing) return;     // the library's own bookkeeping, not a gesture
+      if (display === "density") { applySelection(); return; }   // hidden dots are not pinnable
       if (mode === "pan" && pts.length === 1) {
         // single click on a point in pan mode = pin it (not a selection)
-        scatter.deselect({ preventEvent: true });
         onpin?.(pts[0]);
+        applySelection();      // a pin is not a selection: put back what was there
       } else {
-        onselect?.(pts);
+        onselect?.([...pts]);
       }
     });
-    scatter.subscribe("deselect", () => onselect?.([]));
+    // A click on empty canvas. The parent decides what that means (it keeps a
+    // brushed or budgeted selection); whatever it decides, re-assert it — the
+    // library has already cleared its own highlight, and if the prop did not
+    // change no effect will run to restore it.
+    scatter.subscribe("deselect", () => {
+      if (drawing || display === "density") return;
+      onselect?.([]);
+      queueMicrotask(applySelection);
+    });
     scatter.set({ mouseMode: mode === "select" ? "lasso" : "panZoom" });
     applyCameraBounds();
     sizeWalkCanvas();
@@ -448,30 +537,46 @@
 
   // data / encoding changes. Contours are debounced: during continuous point
   // updates (star-anchor drags, tours) KDE on 20k points per frame would stall.
-  let contourTimer: ReturnType<typeof setTimeout> | null = null;
   $effect(() => {
-    points; color; categorical; optimum; inset;
+    points; color; categorical; optimum; inset; frame;
     if (!scatter) return;
     redraw();
-    contourTimer = setTimeout(computeContours, 220);
-    return () => { if (contourTimer) clearTimeout(contourTimer); };
   });
-  // contour visibility
+  // density: the grid changed (a new question, or its estimate arrived), or it
+  // was switched on/off. Cheap — contouring a 64x64 grid — so no debounce.
   $effect(() => {
-    showDensity;
+    densityGrid; showDensity;
     if (scatter) computeContours();
   });
   // overlay visibility / content changes
   $effect(() => {
     showOptimum; showClusters; clusters; pins; spokes; showSpokes; compass; showCompass; path;
+    outlines;
     if (scatter) positionOverlays();
   });
   // external selection (e.g. parallel-coords brush, kNN)
   $effect(() => {
-    if (!scatter) return;
-    if (selected && selected.length) scatter.select(selected, { preventEvent: true });
-    else scatter.deselect({ preventEvent: true });
+    selected; visible; display;
+    applySelection();
   });
+  $effect(() => { if (display === "density") onhover?.(null); });
+
+  // ---- click = "give me a design here" (density mode) -------------------------
+  // The canvas belongs to the pan/zoom camera, so a click is told apart from a
+  // drag by how far the pointer travelled between down and up.
+  let downAt: [number, number] | null = null;
+  function onWrapDown(e: PointerEvent) {
+    downAt = e.target === canvas ? [e.clientX, e.clientY] : null;
+  }
+  function onWrapUp(e: PointerEvent) {
+    const d = downAt; downAt = null;
+    if (!d || display !== "density" || mode !== "pan" || !onprobe) return;
+    if (Math.hypot(e.clientX - d[0], e.clientY - d[1]) > 4) return;
+    const inv = invScales();
+    if (!inv) return;
+    const r = container.getBoundingClientRect();
+    onprobe(inv[0](e.clientX - r.left), inv[1](e.clientY - r.top));
+  }
   // theme flip: regl bakes the colour maps at set() time and the walk trail is a
   // canvas, so neither follows CSS — both have to be pushed again.
   $effect(() => {
@@ -494,19 +599,33 @@
   });
 </script>
 
-<div class="wrap" bind:this={container}>
-  <canvas bind:this={canvas}></canvas>
+<div class="wrap" class:density={display === "density"} bind:this={container} role="presentation"
+     onpointerdown={onWrapDown} onpointerup={onWrapUp}>
+  <canvas class="pts" bind:this={canvas}></canvas>
   <canvas class="walk" bind:this={walkCanvas}></canvas>
 
   <svg class="overlay">
     <!-- option topography (density contours) -->
+    <!-- The density of designs: nested filled bands (each adds a little of the
+         same ink, so the stack darkens toward the mode), clipped to the exact
+         outline. Drawn UNDER the outlines so the edges stay crisp. -->
     {#if showDensity && contourPaths.length}
-      <g transform={contourTf}>
-        {#each contourPaths as c}
-          <path d={c.d} class="contour" style="stroke-opacity:{c.o}" vector-effect="non-scaling-stroke" />
-        {/each}
+      {#if clipD}
+        <clipPath id="clip-{uid}"><path d={clipD} /></clipPath>
+      {/if}
+      <g clip-path={clipD ? `url(#clip-${uid})` : undefined}>
+        <g transform={contourTf}>
+          {#each contourPaths as c}
+            <path d={c.d} class="band" style="stroke-opacity:{c.o * 0.5}" vector-effect="non-scaling-stroke" />
+          {/each}
+        </g>
       </g>
     {/if}
+
+    <!-- exact outlines: the body, its cost contours, and the user's region -->
+    {#each outlinePx as o (o.key)}
+      <path d={o.d} class="outline {o.kind}" class:active={o.active} />
+    {/each}
 
     <!-- extreme-design spokes -->
     {#each spokePx as s}
@@ -539,6 +658,15 @@
       <circle cx={pathPx.mx} cy={pathPx.my} r="6" class="path-marker" />
     {/if}
   </svg>
+
+  {#each outlinePx as o (o.key)}
+    {#if o.kind === "ring" && o.label}
+      <button class="ring-label" class:active={o.active}
+              style="left:{o.lx}px; top:{o.ly}px"
+              title="everything reachable within {o.label} of the cost optimum — a position outside this line cannot be built for that money by any design. Click to make it your budget."
+              onclick={() => o.level != null && onring?.(o.level)}>{o.label}</button>
+    {/if}
+  {/each}
 
   {#each clusterPx as c}
     <div class="cluster" style="left:{c.x}px; top:{c.y}px">
@@ -583,7 +711,31 @@
     position: absolute; inset: 0; width: 100%; height: 100%;
     pointer-events: none; overflow: visible;
   }
-  .contour { fill: none; stroke: var(--accent); stroke-width: 1; }
+  /* nine bands at 9% of the accent stack to ~57% at the mode */
+  .band { fill: var(--accent); fill-opacity: 0.09; stroke: var(--accent); stroke-width: 0.6; }
+  /* density mode: the dots stay in the scene (the camera and its scales live on
+     that canvas) but are not drawn — and the cursor says a click does something */
+  .wrap.density canvas.pts { opacity: 0; }
+  .wrap.density { cursor: crosshair; }
+  /* the three exact polygons speak the same language as the facet view: neutral
+     tick for the body, amber for cost, accent for "under your constraints" */
+  .outline { fill: none; stroke-linejoin: round; }
+  .outline.coast { stroke: var(--tick); stroke-width: 1.5; stroke-opacity: 0.8; fill: var(--s-02); }
+  .outline.ring { stroke: var(--amber-line); stroke-width: 1; stroke-dasharray: 4 4; stroke-opacity: 0.75; }
+  .outline.ring.active { stroke-dasharray: none; stroke-width: 1.6; stroke-opacity: 1; }
+  .outline.region {
+    stroke: var(--accent); stroke-width: 1.8;
+    fill: color-mix(in srgb, var(--accent) 7%, transparent);
+    filter: drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 45%, transparent));
+  }
+  .ring-label {
+    position: absolute; transform: translate(-50%, -50%);
+    font-size: 10px; line-height: 1; padding: 2px 6px; border-radius: 999px;
+    font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer;
+    background: var(--panel-solid); color: var(--amber);
+    border: 1px solid var(--amber-line);
+  }
+  .ring-label:hover, .ring-label.active { background: var(--amber); color: var(--on-accent); }
   .spoke-line { stroke: var(--b-20); stroke-dasharray: 3 4; }
   .spoke-dot {
     fill: var(--marker-fill); stroke: var(--accent); stroke-width: 1.6;

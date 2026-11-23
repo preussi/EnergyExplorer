@@ -1,6 +1,6 @@
 # AI-Assisted Decision-Making for Designing Energy Systems — Design Sketch
 
-> Semester project (ETH, with the Energy Science Center).
+> Semester project (ETH, with Energy and Process Systems Engineering / EPSE).
 > Goal: an interactive system that lets decision-makers explore the space of
 > near-optimal energy-system designs, returning *agency* to the user instead of
 > handing them a single "optimal" solution.

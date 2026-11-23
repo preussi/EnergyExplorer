@@ -1,0 +1,926 @@
+[
+ {
+  "axes": [
+   "electrolysis",
+   "DAC",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.3248,
+  "cyl_frac": 0.4512,
+  "excess3": 0.2801418439716312,
+  "se": 0.020757982036277017
+ },
+ {
+  "axes": [
+   "wind_onshore",
+   "DAC",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.4536,
+  "cyl_frac": 0.584,
+  "excess3": 0.22328767123287663,
+  "se": 0.01704939673617126
+ },
+ {
+  "axes": [
+   "electrolysis",
+   "battery",
+   "biomass"
+  ],
+  "boxiness3": 0.5424,
+  "cyl_frac": 0.684,
+  "excess3": 0.2070175438596492,
+  "se": 0.014567222116549188
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "DAC",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.4324,
+  "cyl_frac": 0.5404,
+  "excess3": 0.19985196150999263,
+  "se": 0.018334906151994988
+ },
+ {
+  "axes": [
+   "wind_onshore",
+   "electrolysis",
+   "DAC"
+  ],
+  "boxiness3": 0.4756,
+  "cyl_frac": 0.5896,
+  "excess3": 0.19335142469470823,
+  "se": 0.016940443864443225
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "wind_offshore",
+   "wind_onshore"
+  ],
+  "boxiness3": 0.5244,
+  "cyl_frac": 0.6328,
+  "excess3": 0.17130214917825548,
+  "se": 0.015783953385707532
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "battery",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.4648,
+  "cyl_frac": 0.56,
+  "excess3": 0.17000000000000004,
+  "se": 0.01781283646298766
+ },
+ {
+  "axes": [
+   "wind_onshore",
+   "DAC",
+   "battery"
+  ],
+  "boxiness3": 0.5148,
+  "cyl_frac": 0.6144,
+  "excess3": 0.1621093749999999,
+  "se": 0.016268909895847932
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "wind_onshore",
+   "DAC"
+  ],
+  "boxiness3": 0.5476,
+  "cyl_frac": 0.6528,
+  "excess3": 0.16115196078431382,
+  "se": 0.015249052786019821
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "electrolysis",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.4404,
+  "cyl_frac": 0.5232,
+  "excess3": 0.15825688073394495,
+  "se": 0.018976878123627836
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "electrolysis",
+   "battery"
+  ],
+  "boxiness3": 0.5024,
+  "cyl_frac": 0.5896,
+  "excess3": 0.14789687924016293,
+  "se": 0.01696045590118121
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "wind_onshore",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.556,
+  "cyl_frac": 0.652,
+  "excess3": 0.1472392638036809,
+  "se": 0.015240923415158524
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "battery",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.5128,
+  "cyl_frac": 0.6,
+  "excess3": 0.1453333333333332,
+  "se": 0.01666120443825516
+ },
+ {
+  "axes": [
+   "electrolysis",
+   "battery",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.4212,
+  "cyl_frac": 0.4912,
+  "excess3": 0.14250814332247552,
+  "se": 0.02010388910640747
+ },
+ {
+  "axes": [
+   "electrolysis",
+   "DAC",
+   "battery"
+  ],
+  "boxiness3": 0.4172,
+  "cyl_frac": 0.4856,
+  "excess3": 0.14085667215815478,
+  "se": 0.020308752129793207
+ },
+ {
+  "axes": [
+   "DAC",
+   "battery",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.4232,
+  "cyl_frac": 0.492,
+  "excess3": 0.13983739837398368,
+  "se": 0.02008400626915406
+ },
+ {
+  "axes": [
+   "wind_onshore",
+   "electrolysis",
+   "battery"
+  ],
+  "boxiness3": 0.5436,
+  "cyl_frac": 0.6316,
+  "excess3": 0.13932868904369866,
+  "se": 0.01577249564745511
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "ccs_lump",
+   "biomass"
+  ],
+  "boxiness3": 0.582,
+  "cyl_frac": 0.676,
+  "excess3": 0.13905325443786998,
+  "se": 0.014592608561939646
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "DAC",
+   "battery"
+  ],
+  "boxiness3": 0.4864,
+  "cyl_frac": 0.5628,
+  "excess3": 0.1357498223169864,
+  "se": 0.0177617272841911
+ },
+ {
+  "axes": [
+   "battery",
+   "ccs_lump",
+   "biomass"
+  ],
+  "boxiness3": 0.5308,
+  "cyl_frac": 0.6128,
+  "excess3": 0.13381201044386415,
+  "se": 0.01628754759695477
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "wind_offshore",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.518,
+  "cyl_frac": 0.5936,
+  "excess3": 0.12735849056603776,
+  "se": 0.0168354412047143
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "wind_onshore",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.5556,
+  "cyl_frac": 0.6356,
+  "excess3": 0.12586532410320972,
+  "se": 0.015635589173930833
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "electrolysis",
+   "battery"
+  ],
+  "boxiness3": 0.5812,
+  "cyl_frac": 0.664,
+  "excess3": 0.12469879518072291,
+  "se": 0.014860316374762012
+ },
+ {
+  "axes": [
+   "wind_onshore",
+   "ccs_lump",
+   "biomass"
+  ],
+  "boxiness3": 0.6348,
+  "cyl_frac": 0.7208,
+  "excess3": 0.11931187569367363,
+  "se": 0.013359772452252124
+ },
+ {
+  "axes": [
+   "wind_onshore",
+   "battery",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.5152,
+  "cyl_frac": 0.5848,
+  "excess3": 0.11901504787961692,
+  "se": 0.01709195986989872
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "electrolysis",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.4896,
+  "cyl_frac": 0.5556,
+  "excess3": 0.11879049676025921,
+  "se": 0.017994666245460155
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "wind_onshore",
+   "DAC"
+  ],
+  "boxiness3": 0.5728,
+  "cyl_frac": 0.6488,
+  "excess3": 0.11713933415536382,
+  "se": 0.01524882151555767
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "battery",
+   "biomass"
+  ],
+  "boxiness3": 0.684,
+  "cyl_frac": 0.7744,
+  "excess3": 0.11673553719008256,
+  "se": 0.012007047909799905
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "electrolysis",
+   "biomass"
+  ],
+  "boxiness3": 0.688,
+  "cyl_frac": 0.7784,
+  "excess3": 0.11613566289825283,
+  "se": 0.011904158055967324
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "wind_onshore",
+   "battery"
+  ],
+  "boxiness3": 0.6004,
+  "cyl_frac": 0.6788,
+  "excess3": 0.11549793753682958,
+  "se": 0.014431824654292979
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "wind_onshore",
+   "electrolysis"
+  ],
+  "boxiness3": 0.5952,
+  "cyl_frac": 0.672,
+  "excess3": 0.11428571428571443,
+  "se": 0.01460872910236871
+ },
+ {
+  "axes": [
+   "wind_onshore",
+   "electrolysis",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.5144,
+  "cyl_frac": 0.5788,
+  "excess3": 0.1112646855563234,
+  "se": 0.017269958430683793
+ },
+ {
+  "axes": [
+   "electrolysis",
+   "ccs_lump",
+   "biomass"
+  ],
+  "boxiness3": 0.5204,
+  "cyl_frac": 0.5836,
+  "excess3": 0.10829335161069231,
+  "se": 0.01712075622572157
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "electrolysis",
+   "DAC"
+  ],
+  "boxiness3": 0.4772,
+  "cyl_frac": 0.5348,
+  "excess3": 0.10770381451009725,
+  "se": 0.018679128252993726
+ },
+ {
+  "axes": [
+   "nuclear",
+   "DAC",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.6264,
+  "cyl_frac": 0.7016,
+  "excess3": 0.10718358038768538,
+  "se": 0.013790173289075705
+ },
+ {
+  "axes": [
+   "wind_onshore",
+   "electrolysis",
+   "biomass"
+  ],
+  "boxiness3": 0.6992,
+  "cyl_frac": 0.7828,
+  "excess3": 0.10679611650485432,
+  "se": 0.011717064063511874
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "DAC",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.4932,
+  "cyl_frac": 0.548,
+  "excess3": 0.09999999999999998,
+  "se": 0.018246487513199437
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "DAC",
+   "battery"
+  ],
+  "boxiness3": 0.544,
+  "cyl_frac": 0.6044,
+  "excess3": 0.099933818663137,
+  "se": 0.01648114617209623
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "electrolysis",
+   "biomass"
+  ],
+  "boxiness3": 0.6516,
+  "cyl_frac": 0.7192,
+  "excess3": 0.09399332591768628,
+  "se": 0.013249818460575111
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "electrolysis",
+   "DAC"
+  ],
+  "boxiness3": 0.5156,
+  "cyl_frac": 0.5672,
+  "excess3": 0.09097320169252487,
+  "se": 0.017621882254833122
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "wind_onshore",
+   "electrolysis"
+  ],
+  "boxiness3": 0.5756,
+  "cyl_frac": 0.632,
+  "excess3": 0.08924050632911396,
+  "se": 0.015640873286383705
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "wind_offshore",
+   "biomass"
+  ],
+  "boxiness3": 0.6936,
+  "cyl_frac": 0.7612,
+  "excess3": 0.08880714661061484,
+  "se": 0.012112398165571454
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "wind_onshore",
+   "battery"
+  ],
+  "boxiness3": 0.6084,
+  "cyl_frac": 0.6652,
+  "excess3": 0.08538785327720977,
+  "se": 0.014675526783868154
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "battery",
+   "biomass"
+  ],
+  "boxiness3": 0.7472,
+  "cyl_frac": 0.8156,
+  "excess3": 0.083864639529181,
+  "se": 0.010657608065361191
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "ccs_lump",
+   "biomass"
+  ],
+  "boxiness3": 0.61,
+  "cyl_frac": 0.6656,
+  "excess3": 0.08353365384615385,
+  "se": 0.014655947594059134
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "wind_offshore",
+   "battery"
+  ],
+  "boxiness3": 0.5928,
+  "cyl_frac": 0.6456,
+  "excess3": 0.0817843866171003,
+  "se": 0.015220343576715244
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "wind_onshore",
+   "biomass"
+  ],
+  "boxiness3": 0.7784,
+  "cyl_frac": 0.8468,
+  "excess3": 0.08077468115257447,
+  "se": 0.009809241751508224
+ },
+ {
+  "axes": [
+   "DAC",
+   "ccs_lump",
+   "biomass"
+  ],
+  "boxiness3": 0.5304,
+  "cyl_frac": 0.576,
+  "excess3": 0.07916666666666661,
+  "se": 0.017328992512015275
+ },
+ {
+  "axes": [
+   "wind_onshore",
+   "battery",
+   "biomass"
+  ],
+  "boxiness3": 0.7468,
+  "cyl_frac": 0.8108,
+  "excess3": 0.07893438579181045,
+  "se": 0.010726307941275383
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "wind_offshore",
+   "DAC"
+  ],
+  "boxiness3": 0.5348,
+  "cyl_frac": 0.5804,
+  "excess3": 0.07856650585802893,
+  "se": 0.017187715017886324
+ },
+ {
+  "axes": [
+   "nuclear",
+   "wind_onshore",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.7768,
+  "cyl_frac": 0.8416,
+  "excess3": 0.07699619771863109,
+  "se": 0.009895231805539572
+ },
+ {
+  "axes": [
+   "nuclear",
+   "photovoltaics",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.7424,
+  "cyl_frac": 0.8032,
+  "excess3": 0.07569721115537853,
+  "se": 0.010889255971860724
+ },
+ {
+  "axes": [
+   "nuclear",
+   "electrolysis",
+   "DAC"
+  ],
+  "boxiness3": 0.6464,
+  "cyl_frac": 0.6972,
+  "excess3": 0.07286288009179587,
+  "se": 0.01371448233028878
+ },
+ {
+  "axes": [
+   "nuclear",
+   "battery",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.6624,
+  "cyl_frac": 0.7144,
+  "excess3": 0.0727883538633819,
+  "se": 0.013238839914087681
+ },
+ {
+  "axes": [
+   "nuclear",
+   "wind_onshore",
+   "DAC"
+  ],
+  "boxiness3": 0.8068,
+  "cyl_frac": 0.8604,
+  "excess3": 0.06229660622966071,
+  "se": 0.009177324745387464
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "wind_offshore",
+   "electrolysis"
+  ],
+  "boxiness3": 0.5684,
+  "cyl_frac": 0.606,
+  "excess3": 0.06204620462046195,
+  "se": 0.016346512997742126
+ },
+ {
+  "axes": [
+   "nuclear",
+   "wind_onshore",
+   "battery"
+  ],
+  "boxiness3": 0.8068,
+  "cyl_frac": 0.8596,
+  "excess3": 0.061423918101442654,
+  "se": 0.009185865764229147
+ },
+ {
+  "axes": [
+   "nuclear",
+   "wind_offshore",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.7548,
+  "cyl_frac": 0.794,
+  "excess3": 0.04937027707808561,
+  "se": 0.01083641607638711
+ },
+ {
+  "axes": [
+   "nuclear",
+   "photovoltaics",
+   "electrolysis"
+  ],
+  "boxiness3": 0.8184,
+  "cyl_frac": 0.86,
+  "excess3": 0.048372093023255736,
+  "se": 0.008965453798732025
+ },
+ {
+  "axes": [
+   "nuclear",
+   "wind_offshore",
+   "electrolysis"
+  ],
+  "boxiness3": 0.7312,
+  "cyl_frac": 0.7652,
+  "excess3": 0.04443282801881865,
+  "se": 0.011587446923466417
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "wind_onshore",
+   "biomass"
+  ],
+  "boxiness3": 0.764,
+  "cyl_frac": 0.7992,
+  "excess3": 0.04404404404404405,
+  "se": 0.010626180805977476
+ },
+ {
+  "axes": [
+   "nuclear",
+   "photovoltaics",
+   "DAC"
+  ],
+  "boxiness3": 0.7608,
+  "cyl_frac": 0.7956,
+  "excess3": 0.043740573152337814,
+  "se": 0.010723858153027519
+ },
+ {
+  "axes": [
+   "nuclear",
+   "wind_offshore",
+   "battery"
+  ],
+  "boxiness3": 0.7908,
+  "cyl_frac": 0.8236,
+  "excess3": 0.03982515784361351,
+  "se": 0.009877063096630539
+ },
+ {
+  "axes": [
+   "nuclear",
+   "photovoltaics",
+   "battery"
+  ],
+  "boxiness3": 0.8632,
+  "cyl_frac": 0.8984,
+  "excess3": 0.03918076580587715,
+  "se": 0.00764995740382847
+ },
+ {
+  "axes": [
+   "nuclear",
+   "battery",
+   "biomass"
+  ],
+  "boxiness3": 0.8828,
+  "cyl_frac": 0.914,
+  "excess3": 0.03413566739606122,
+  "se": 0.0070384781706659865
+ },
+ {
+  "axes": [
+   "nuclear",
+   "DAC",
+   "battery"
+  ],
+  "boxiness3": 0.7216,
+  "cyl_frac": 0.7464,
+  "excess3": 0.033226152197213255,
+  "se": 0.012009951197864134
+ },
+ {
+  "axes": [
+   "nuclear",
+   "wind_onshore",
+   "electrolysis"
+  ],
+  "boxiness3": 0.82,
+  "cyl_frac": 0.846,
+  "excess3": 0.030732860520094607,
+  "se": 0.009082445726855107
+ },
+ {
+  "axes": [
+   "nuclear",
+   "electrolysis",
+   "biomass"
+  ],
+  "boxiness3": 0.8576,
+  "cyl_frac": 0.8836,
+  "excess3": 0.029425079221367167,
+  "se": 0.00790991231715256
+ },
+ {
+  "axes": [
+   "wind_onshore",
+   "DAC",
+   "biomass"
+  ],
+  "boxiness3": 0.7548,
+  "cyl_frac": 0.7752,
+  "excess3": 0.02631578947368418,
+  "se": 0.011099218736650368
+ },
+ {
+  "axes": [
+   "nuclear",
+   "photovoltaics",
+   "wind_onshore"
+  ],
+  "boxiness3": 0.8144,
+  "cyl_frac": 0.8348,
+  "excess3": 0.024436990896022914,
+  "se": 0.009314411565552872
+ },
+ {
+  "axes": [
+   "nuclear",
+   "electrolysis",
+   "ccs_lump"
+  ],
+  "boxiness3": 0.692,
+  "cyl_frac": 0.7072,
+  "excess3": 0.021493212669683404,
+  "se": 0.01305618060887182
+ },
+ {
+  "axes": [
+   "nuclear",
+   "wind_onshore",
+   "biomass"
+  ],
+  "boxiness3": 0.9688,
+  "cyl_frac": 0.9888,
+  "excess3": 0.020226537216828544,
+  "se": 0.003516542738435567
+ },
+ {
+  "axes": [
+   "wind_offshore",
+   "DAC",
+   "biomass"
+  ],
+  "boxiness3": 0.6736,
+  "cyl_frac": 0.6872,
+  "excess3": 0.019790454016298087,
+  "se": 0.013646552776537283
+ },
+ {
+  "axes": [
+   "nuclear",
+   "electrolysis",
+   "battery"
+  ],
+  "boxiness3": 0.7432,
+  "cyl_frac": 0.7564,
+  "excess3": 0.01745108408249607,
+  "se": 0.011551246074970158
+ },
+ {
+  "axes": [
+   "nuclear",
+   "wind_offshore",
+   "DAC"
+  ],
+  "boxiness3": 0.798,
+  "cyl_frac": 0.8096,
+  "excess3": 0.014328063241106692,
+  "se": 0.009918285983497496
+ },
+ {
+  "axes": [
+   "nuclear",
+   "photovoltaics",
+   "biomass"
+  ],
+  "boxiness3": 0.93,
+  "cyl_frac": 0.9428,
+  "excess3": 0.013576580398811933,
+  "se": 0.005412537472283865
+ },
+ {
+  "axes": [
+   "nuclear",
+   "DAC",
+   "biomass"
+  ],
+  "boxiness3": 0.892,
+  "cyl_frac": 0.9036,
+  "excess3": 0.012837538733952991,
+  "se": 0.0068698630312762615
+ },
+ {
+  "axes": [
+   "DAC",
+   "battery",
+   "biomass"
+  ],
+  "boxiness3": 0.636,
+  "cyl_frac": 0.6432,
+  "excess3": 0.011194029850746245,
+  "se": 0.014961089107167041
+ },
+ {
+  "axes": [
+   "nuclear",
+   "wind_offshore",
+   "wind_onshore"
+  ],
+  "boxiness3": 0.8336,
+  "cyl_frac": 0.8428,
+  "excess3": 0.010915994304698584,
+  "se": 0.008838142156913314
+ },
+ {
+  "axes": [
+   "photovoltaics",
+   "DAC",
+   "biomass"
+  ],
+  "boxiness3": 0.6864,
+  "cyl_frac": 0.6936,
+  "excess3": 0.01038062283737018,
+  "se": 0.013378196654251983
+ },
+ {
+  "axes": [
+   "nuclear",
+   "wind_offshore",
+   "biomass"
+  ],
+  "boxiness3": 0.9632,
+  "cyl_frac": 0.9724,
+  "excess3": 0.00946112710818603,
+  "se": 0.0038722839114979555
+ },
+ {
+  "axes": [
+   "nuclear",
+   "ccs_lump",
+   "biomass"
+  ],
+  "boxiness3": 0.7732,
+  "cyl_frac": 0.7804,
+  "excess3": 0.009226037929267017,
+  "se": 0.010731988107185644
+ },
+ {
+  "axes": [
+   "electrolysis",
+   "DAC",
+   "biomass"
+  ],
+  "boxiness3": 0.5844,
+  "cyl_frac": 0.5876,
+  "excess3": 0.005445881552076259,
+  "se": 0.01677417160297146
+ },
+ {
+  "axes": [
+   "nuclear",
+   "photovoltaics",
+   "wind_offshore"
+  ],
+  "boxiness3": 0.8056,
+  "cyl_frac": 0.8056,
+  "excess3": 0.0,
+  "se": 0.009824679622876002
+ }
+]

@@ -1,13 +1,16 @@
 <script lang="ts">
   import {
     getMeta, getProjection, getColor, getSamples, getClusters, getExtremes, generate,
-    getFlexibility, getDependence, getShadowPairs, getMarginals,
+    getFlexibility, getDependence, getShadowPairs, getMarginals, getOutline, getTriples,
+    getFrameDensity, getDesignAt, type DensityGrid,
+    type Triple,
     type Meta, type Projection, type ColorData, type SamplesData, type ClustersData,
     type GenerateResult, type ConstraintInput, type ExtremeDesign, type FlexRange,
     type Dependence, type DependenceMetric, type ShadowPair, type Marginals,
+    type Price,
     setDatasetId, storedDatasetId, UnknownDataset,
   } from "./lib/api";
-  import { onMount } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { fly } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
   import Landing from "./lib/Landing.svelte";
@@ -24,12 +27,15 @@
   import { getShadow, type CornerGaps } from "./lib/api";
   import { CAT, classifyFacet, GAP_EPS_DEFAULT } from "./lib/facets";
 
+  // The big payloads are `$state.raw`: they are only ever REPLACED, never mutated
+  // in place, and a deep proxy over 20k x 9 numbers makes every read in a hot
+  // loop (violin binning, row filtering, the facet scatter) go through a trap.
   let meta = $state<Meta | null>(null);
-  let proj = $state<Projection | null>(null);
-  let colorData = $state<ColorData | null>(null);
-  let samples = $state<SamplesData | null>(null);
+  let proj = $state.raw<Projection | null>(null);
+  let colorData = $state.raw<ColorData | null>(null);
+  let samples = $state.raw<SamplesData | null>(null);
   let clustersData = $state<ClustersData | null>(null);
-  let extremesData = $state<ExtremeDesign[]>([]);
+  let extremesData = $state.raw<ExtremeDesign[]>([]);
 
   // Cap how many designs are rendered. The 20k full set is visually overwhelming;
   // the backend downsamples deterministically (seeded), and color / parallel-coords
@@ -39,11 +45,22 @@
   let method = $state("pca");
   const sampler = "chrrt"; // sampler choice removed from UI; chrrt is the default view
   let field = $state(""); // "" = no color encoding (default)
+  // ONE flag for the cost optimum everywhere it is drawn: the tick on each
+  // Profiles row, the dot on the facet, the ◯ on the Map. There were two (rail
+  // and Map), and the facet obeyed neither — so the "optimum" checkbox beside
+  // the facet visibly did nothing to it.
   let showOptimum = $state(true);
   let showClusters = $state(true);
 
   // visual-analytics overlays
-  let showDensity = $state(true);
+  // How the cloud is drawn. "density" is the default: 20,000 dots answer "is
+  // there a design here" 20,000 times and nothing else, while a density says how
+  // MANY complete designs land on each spot — how much freedom is left there —
+  // and leaves the canvas free for a click to mean "give me a design here".
+  // "points" keeps the classic scatter (hover a sample, pin it, lasso).
+  let mapDisplay = $state<"density" | "points">("density");
+  let showCoast = $state(true);
+  let showRings = $state(true);
   let showCompass = $state(false);
   let showSpokes = $state(false);
   let walkOn = $state(false);
@@ -58,7 +75,7 @@
   let mouse = $state<[number, number]>([0, 0]);
 
   // linked selection (row indices; identity between scatter & parallel coords)
-  let selected = $state<number[] | null>(null);
+  let selected = $state.raw<number[] | null>(null);
   let mode = $state<"pan" | "select">("pan");
 
   // ---- view mode: the coupling matrix vs the projection map ----
@@ -67,9 +84,9 @@
   // Parallel coords have no tab either — they are the bottom strip in both views.
   let viewMode = $state<"map" | "coupling">("coupling");
   // pairwise dependence (dCor / MI / Pearson) for the Coupling matrix
-  let depData = $state<Dependence | null>(null);
+  let depData = $state.raw<Dependence | null>(null);
   let depMetric = $state<DependenceMetric>("dcor");
-  let shadowPairs = $state<ShadowPair[]>([]);   // boxiness per pair (facet fallback order)
+  let shadowPairs = $state.raw<ShadowPair[]>([]);   // boxiness per pair (facet fallback order)
   // a pair to draw in the facet panel (set by clicking a heatmap cell); one-shot,
   // FacetView consumes and clears it (see onconsumepair).
   let facetSel = $state<{ x: string; y: string } | null>(null);
@@ -78,10 +95,35 @@
   let couplingPair = $state<{ x: string; y: string } | null>(null);
   // ⛶ full view: the docked facet takes the whole coupling region (matrix hidden)
   let couplingFull = $state(false);
+  // the pair (or triple) under the cursor in the matrix — lights up its Profiles rows
+  let hotAxes = $state<string[]>([]);
+  // ---- three-way structure ----
+  // A third axis contoured over the docked facet (see FacetView), and the ranked
+  // list of triples no pairwise cell can show. The list is the cubic term, so it
+  // is fetched lazily AFTER the tool is open, never as part of the build.
+  let facetThird = $state<string | null>(null);
+  let triplesData = $state.raw<Triple[] | null>(null);
+  let triplesFor: string | null = null;      // dataset id the list belongs to
+  $effect(() => {
+    const id = meta?.dataset.id ?? null;
+    if (!started || !id || !shadowPairs.length || triplesFor === id) return;
+    triplesFor = id;
+    triplesData = null;
+    getTriples()
+      .then((r) => { if (triplesFor === id) triplesData = r.triples; })
+      .catch(() => { if (triplesFor === id) triplesData = []; });
+  });
+  /** merge a 2-D cut from the facet into the row brushes (null = clear the pair's) */
+  function onFacetBox(cuts: { axis: string; min: number; max: number }[] | null, pair: string[]) {
+    const keep = brushConstraints.filter((c) => !pair.includes(c.axis));
+    simPin = null;
+    if (!cuts && !keep.length) { clearSelection(); return; }
+    pcoords?.setBrushes([...keep, ...(cuts ?? [])]);
+  }
 
   // ---- star coordinates (user-steered linear projection) ----
   const isStar = $derived(method === "star");
-  let normTech = $state<number[][] | null>(null); // (≤ DISPLAY_N) x 9, normalized tech values
+  let normTech = $state.raw<number[][] | null>(null); // (≤ DISPLAY_N) x 9, normalized tech values
   let starAnchors = $state<[number, number][]>([]);
   let touring = $state(false);
   let tourTimer: ReturnType<typeof setInterval> | null = null;
@@ -103,7 +145,10 @@
     return c[0].map((_, j) => [(c[0][j] / maxN) * 0.85, (c[1][j] / maxN) * 0.85]);
   }
   function circleAnchors(): [number, number][] {
-    const n = (meta?.axes.length ?? 10) - 1;
+    // one anchor per axis. This read `axes.length - 1`, left over from when cost
+    // was a tenth axis — so the LAST technology had no anchor and star mode
+    // silently projected without it.
+    const n = meta?.axes.length ?? 9;
     return Array.from({ length: n }, (_, j) => {
       const a = (j / n) * 2 * Math.PI;
       return [0.7 * Math.cos(a), 0.7 * Math.sin(a)] as [number, number];
@@ -222,6 +267,182 @@
     return [x, y];
   });
 
+  // ---- the Map's exact geometry ---------------------------------------------
+  // A uniform sample of a convex body has no clusters and no edge, so its 2-D
+  // projection is a blob. What IS exact about it is the body's shadow under the
+  // same linear map — and every Map projection is a linear map of the normalized
+  // axes (PCA loadings, star anchors). So the Map gets what the facets have: an
+  // LP outline, nested "reachable within +X%" cost contours, and the outline of
+  // the current question. See generate.outline.
+  const RING_LEVELS = [0.1, 0.25, 0.5, 0.75];   // fractions of the epsilon band
+  /** the current projection as two weight rows + offset, or null when unknown */
+  const mapFrame = $derived.by(() => {
+    if (!meta) return null;
+    if (isStar) {
+      if (!starAnchors.length) return null;
+      return { w1: starAnchors.map((a) => a[0]), w2: starAnchors.map((a) => a[1]), off: [0, 0] };
+    }
+    const C = proj?.components, o = proj?.optimum, z = meta.optimum.norm;
+    if (!C || !o || C[0].length !== z.length) return null;
+    // PCA centres on the sample mean, which the API does not ship — but it does
+    // ship where the optimum lands, and that pins the same offset
+    const dot = (w: number[]) => w.reduce((t, v, j) => t + v * z[j], 0);
+    return { w1: C[0], w2: C[1], off: [o[0] - dot(C[0]), o[1] - dot(C[1])] };
+  });
+  type MapGeom = { coast: number[][]; rings: { level: number; poly: number[][] }[] };
+  let mapGeom = $state.raw<MapGeom | null>(null);
+  let mapRegion = $state.raw<number[][] | null>(null);
+  const shift = (poly: number[][], off: number[]) => poly.map((q) => [q[0] + off[0], q[1] + off[1]]);
+  // The body and its contours: once per frame. Cleared at once when the frame
+  // moves (a stale outline over re-projected points is simply wrong), and
+  // debounced, which is also what hides it while a star tour is in motion.
+  let geomSeq = 0;
+  $effect(() => {
+    const f = mapFrame;
+    const my = ++geomSeq;
+    mapGeom = null;
+    if (!f) return;
+    const t = setTimeout(async () => {
+      try {
+        const r = await getOutline(f.w1, f.w2, [], null, RING_LEVELS);
+        if (my !== geomSeq || !r.feasible) return;
+        mapGeom = {
+          coast: shift(r.polygon, f.off),
+          rings: r.rings.map((g) => ({ level: g.level, poly: shift(g.polygon, f.off) })),
+        };
+      } catch { /* the Map still works as a plain scatter */ }
+    }, 220);
+    return () => clearTimeout(t);
+  });
+  // The current question's outline — only fetched while the Map is on screen.
+  let regionSeq = 0;
+  $effect(() => {
+    const f = mapFrame, cons = allConstraints, bud = budgetArg, on = viewMode === "map";
+    const my = ++regionSeq;
+    mapRegion = null;
+    if (!f || !on || (!cons.length && bud == null)) return;
+    const t = setTimeout(async () => {
+      try {
+        const r = await getOutline(f.w1, f.w2, cons, bud);
+        if (my === regionSeq && r.feasible) mapRegion = shift(r.polygon, f.off);
+      } catch { /* keep the dimmed points as the only cue */ }
+    }, 300);
+    return () => clearTimeout(t);
+  });
+  // ---- the Map's density -----------------------------------------------------
+  // Estimated on the server from hit-and-run CHORDS inside the body being asked
+  // about (generate.density_grid) — not from the drawn points, and never from a
+  // filtered base cloud: under a +2.5% budget that leaves 49 dots, and drawn
+  // dimmed, 15,570 over-budget ones sat inside the budget outline.
+  // The pristine density is fetched as soon as the frame is known and kept per
+  // frame, so clearing a question restores it instantly; a question's density is
+  // only fetched while the Map is showing it.
+  const shiftGrid = (g: DensityGrid, off: number[]): DensityGrid =>
+    ({ ...g, x: [g.x[0] + off[0], g.x[1] + off[0]], y: [g.y[0] + off[1], g.y[1] + off[1]] });
+  let baseDensity = $state.raw<{ frame: object; grid: DensityGrid } | null>(null);
+  let baseDensSeq = 0;
+  $effect(() => {
+    const f = mapFrame;
+    const my = ++baseDensSeq;
+    if (!f) return;
+    const t = setTimeout(async () => {
+      try {
+        const r = await getFrameDensity(f.w1, f.w2);
+        if (my === baseDensSeq && r.feasible) baseDensity = { frame: f, grid: shiftGrid(r, f.off) };
+      } catch { /* the Map falls back to an empty density; points mode still works */ }
+    }, 240);
+    return () => clearTimeout(t);
+  });
+  let questionDensity = $state.raw<DensityGrid | null>(null);
+  let regionBusy = $state(false);
+  let qDensSeq = 0;
+  $effect(() => {
+    const f = mapFrame, cons = allConstraints, bud = budgetArg;
+    const on = viewMode === "map" && mapDisplay === "density";
+    const my = ++qDensSeq;
+    questionDensity = null;
+    if (!f || !on || (!cons.length && bud == null)) { regionBusy = false; return; }
+    regionBusy = true;
+    const t = setTimeout(async () => {
+      try {
+        const r = await getFrameDensity(f.w1, f.w2, cons, bud);
+        if (my === qDensSeq && r.feasible) questionDensity = shiftGrid(r, f.off);
+      } catch { /* keep the region outline as the only cue */ }
+      finally { if (my === qDensSeq) regionBusy = false; }
+    }, 320);
+    return () => clearTimeout(t);
+  });
+  const questionSet = $derived.by(() => allConstraints.length > 0 || budgetArg != null);
+  /** what the Map draws: the question's density while one is set (nothing while
+   *  it is in flight — the pristine one must not stand in for it) */
+  const mapDensity = $derived(
+    questionSet ? questionDensity
+      : baseDensity && baseDensity.frame === mapFrame ? baseDensity.grid : null);
+
+  // ---- click the Map: a real design at that spot --------------------------------
+  // Every design projecting onto one position is a whole slice of the body, so
+  // the backend picks by rule — the CHEAPEST one there. It is pinned like any
+  // other design, so it shows up in the rail, the facets and the CSV.
+  let mapNote = $state<string | null>(null);
+  let mapNoteTimer: ReturnType<typeof setTimeout> | undefined;
+  function flashNote(msg: string) {
+    mapNote = msg;
+    clearTimeout(mapNoteTimer);
+    mapNoteTimer = setTimeout(() => (mapNote = null), 2600);
+  }
+  let spotSeq = 0;
+  async function designAt(x: number, y: number) {
+    const f = mapFrame;
+    if (!f || !meta) return;
+    if (pins.length >= 6) { flashNote("six designs are pinned — remove one first"); return; }
+    try {
+      const d = await getDesignAt(f.w1, f.w2, [x - f.off[0], y - f.off[1]], allConstraints, budgetArg);
+      if (!d.feasible || !d.values) {
+        flashNote(allConstraints.length || budgetOn
+          ? "no design can be built there under your constraints"
+          : "no near-optimal design lands there — it is outside the boundary");
+        return;
+      }
+      const note = d.rule === "cheapest" && d.premium_pct != null
+        ? `cheapest design here · +${d.premium_pct.toFixed(2)}%`
+        : "a central design here";
+      addPin(`spot ${++spotSeq}`, d.values, [x, y], d.norm, note);
+    } catch (e) { flashNote((e as Error).message); }
+  }
+
+  const mapOutlines = $derived.by(() => {
+    const g = mapGeom;
+    if (!g) return [];
+    const eps = costMeta?.epsilon ?? 0.1;
+    const out: { key: string; kind: "coast" | "ring" | "region"; poly: number[][];
+                 label?: string; level?: number; active?: boolean }[] = [];
+    if (showCoast) out.push({ key: "coast", kind: "coast", poly: g.coast });
+    if (showRings && hasCost)
+      for (const r of g.rings)
+        out.push({ key: `ring${r.level}`, kind: "ring", poly: r.poly, level: r.level,
+                   label: `+${+(100 * eps * r.level).toFixed(2)}%`,
+                   active: budgetOn && Math.abs(budget - r.level) < 1e-6 });
+    if (mapRegion) out.push({ key: "region", kind: "region", poly: mapRegion });
+    return out;
+  });
+
+  // ---- cost: a derived readout and a ceiling, never a tenth row -------------
+  // `budget` is a cost CEILING on the epsilon band (1 = the dataset's own
+  // epsilon, i.e. off). It is a CONSTRAINT, not a display filter: it goes to
+  // every LP, so the amber bands, the facet and generation all shrink with it.
+  // There is deliberately no floor — `cost >= t` is the complement of a convex
+  // sublevel set and cannot be a polytope (see Dataset.budget_rows).
+  let budget = $state(1);
+  const costMeta = $derived(meta?.cost ?? null);
+  const hasCost = $derived(!!costMeta?.available);
+  const budgetOn = $derived(hasCost && budget < 1 - 1e-9);
+  /** the ceiling as a percentage over the optimum (epsilon is the full band) */
+  const budgetPct = $derived(100 * (costMeta?.epsilon ?? 0.1) * budget);
+  /** null when off, so every request/cache key sees "no ceiling" as absent */
+  const budgetArg = $derived<number | null>(budgetOn ? budget : null);
+  /** price of the current question — cheapest design that still satisfies it */
+  let price = $state<Price | null>(null);
+
   // ---- remaining flexibility (exact LP ranges under current constraints) ----
   let flexBase = $state<FlexRange[]>([]);
   let flexCur = $state<FlexRange[]>([]);
@@ -240,6 +461,8 @@
      *  (dark pastels are 1.2-1.6:1 on white), and a colour baked in at pin time
      *  would keep the old theme's value after a flip. */
     slot: number;
+    /** how a generated pin was chosen ("cheapest design at this spot · +1.2%") */
+    note?: string;
   }
   let pins = $state<Pin[]>([]);
   let pinSeq = 0;
@@ -249,7 +472,8 @@
   let hoverPin = $state<number | null>(null); // index into pins
   let simPin = $state<number | null>(null); // pin id whose "find similar" highlight is active
 
-  function addPin(label: string, values: number[], point: [number, number], normVals?: number[]) {
+  function addPin(label: string, values: number[], point: [number, number], normVals?: number[],
+                  note?: string) {
     if (pins.length >= 6) return;
     if (pins.some((p) => p.label === label)) return;
     // Pick the first palette color not already in use, so removing a pin and
@@ -259,8 +483,9 @@
     while (slot < PIN_SLOTS && used.has(slot)) slot++;
     if (slot >= PIN_SLOTS) slot = pins.length % PIN_SLOTS;
     pins = [...pins, {
-      id: pinSeq++, label, values, point, normTech: normVals, slot,
+      id: pinSeq++, label, values, point, normTech: normVals, slot, note,
     }];
+    trayTab = "pins";          // show what was just pinned
     morphT = 0;
   }
   function pinRow(i: number) {
@@ -317,7 +542,7 @@
   function findSimilar(p: Pin) {
     if (simPin === p.id) { clearSelection(); return; } // clicking again clears it
     if (!dispValues.length || !techRanges.length) return;
-    clearBrushConstraints();
+    if (brushConstraints.length) pcoords?.clearBrushes();
     const tech = dispFields.map((_, j) => j).filter((j) => dispFields[j] !== "net_present_cost");
     const span = tech.map((j) => {
       const rg = techRanges[techIdxOf(j)] ?? { min: 0, max: 1 };
@@ -346,6 +571,20 @@
     return -1;
   }
 
+  // A gesture on the Map. A lasso is its own question, so it REPLACES the brushes
+  // — visibly: this used to clear the constraints but leave the brush rectangles
+  // on their rows, describing a question that was no longer being asked. An empty
+  // click is not a question at all, so it must not wipe a brushed one; it only
+  // clears a selection that came from the Map (a lasso, or "similar").
+  function onMapSelect(idx: number[]) {
+    if (idx.length) {
+      if (brushConstraints.length) pcoords?.clearBrushes();
+      selected = idx; simPin = null;
+    } else if (!brushConstraints.length) {
+      selected = null; simPin = null;
+    }
+  }
+
   function clearSelection() {
     selected = null;
     simPin = null;
@@ -356,7 +595,7 @@
   }
 
   // ---- Phase 3: steering / generation ----
-  let candidates = $state<GenerateResult | null>(null);
+  let candidates = $state.raw<GenerateResult | null>(null);
   let generating = $state(false);
   let genMsg = $state<string | null>(null);
   // Constraints come from ONE place: dragging along a row. A separate typed
@@ -376,18 +615,20 @@
   let flexSeq = 0;
   $effect(() => {
     const cons = allConstraints;
+    const bud = budgetArg;              // a ceiling is a constraint: refetch on it
     const my = ++flexSeq; // invalidates any in-flight response, incl. on clear
-    if (!cons.length) {
-      flexCur = flexBase; flexFeasible = true; flexBusy = false;
+    if (!cons.length && bud == null) {
+      flexCur = flexBase; flexFeasible = true; flexBusy = false; price = null;
       return;
     }
     flexBusy = true;
     flexTimer = setTimeout(async () => {
       try {
-        const r = await getFlexibility(cons);
+        const r = await getFlexibility(cons, bud);
         if (my !== flexSeq) return;
         flexFeasible = r.feasible;
         flexCur = r.feasible ? r.ranges : flexCur;
+        price = r.price ?? null;
       } catch { /* keep last */ }
       finally { if (my === flexSeq) flexBusy = false; }
     }, 350);
@@ -405,11 +646,13 @@
         method = "pca";
         await loadProjection(); loadClusters();
       }
-      const res = await generate({ sampler, n: genN, constraints: allConstraints });
+      const res = await generate({ sampler, n: genN, constraints: allConstraints,
+                                    budget: budgetArg });
       if (!res.feasible || res.n === 0) {
         candidates = null;
         genMsg = "No feasible designs under these constraints — try relaxing them.";
       } else {
+        candBudget = budgetArg;
         candidates = res;
         selected = null;
       }
@@ -419,6 +662,18 @@
       generating = false;
     }
   }
+  // Candidates are a sample of the body AS IT WAS when they were generated. The
+  // brushes cannot change under them (leaving candidate mode clears those), but
+  // the budget can — and a set generated at +5% is simply wrong at +1%: nothing
+  // dimmed, while the topbar chip asserted the tighter ceiling. So a budget change
+  // drops back to the base cloud, keeping the brushes and re-deriving their rows.
+  let candBudget: number | null = null;
+  $effect(() => {
+    const b = budgetArg;
+    if (!untrack(() => candidates) || b === candBudget) return;
+    candidates = null; genMsg = null;
+    tick().then(() => pcoords?.reapply());
+  });
   function backToFull() {
     candidates = null; genMsg = null; selected = null;
     pcoords?.clearBrushes();
@@ -477,6 +732,9 @@
     normTech = null; starAnchors = []; // projection changed; refetch/reinit lazily
     if (method === "star") ensureNormTech();
     loadProjection(); loadColor(); loadSamples(); loadClusters(); loadExtremes();
+    // `selected` was dropped above but the brushes were not: without this the
+    // rail kept its brush rectangles while nothing was selected any more
+    tick().then(() => pcoords?.reapply());
   }
 
   // dependence depends only on the sampler — (re)load when it changes
@@ -513,12 +771,16 @@
   // state that belonged to the previous dataset (pins, tour, constraints…).
   async function reloadAll() {
     selected = null; candidates = null; genMsg = null;
+    // A ceiling is meaningless across datasets — epsilon and c* both change, and
+    // a carried-over budget would silently restrict a body the user never capped.
+    budget = 1; price = null;
     pins = []; stopMorph(); morphT = 0;
     if (touring) toggleTour();
     normTech = null; starAnchors = [];
     brushConstraints = [];
-    facetSel = null; couplingPair = null; couplingFull = false;
+    facetSel = null; couplingPair = null; couplingFull = false; facetThird = null;
     shadowPairs = []; depData = null; // force the dependence/shadow-pair effects to refetch
+    depMetric = "dcor";               // `geom` may not exist on the next dataset
     try {
       const m = await getMeta();
       meta = m;
@@ -650,7 +912,7 @@
       target: '[data-tour="views"]',
       title: "Two views",
       body: [
-        "Coupling shows how the levers constrain each other. Map is a PCA projection of the design cloud.",
+        "Coupling shows how the levers constrain each other. Map lays every design out in 2-D inside the exact boundary of the space, with contours of what each extra % of cost makes reachable.",
         "The exact trade-off boundaries live inside Coupling — click a cell to open one.",
       ],
       setup: "reset",
@@ -696,7 +958,7 @@
       title: "Does anything survive?",
       body: [
         "The verdict on your constraints. Whether any feasible design survives at all is decided by a linear program on the polytope — not by whether sampled designs happened to land there — so it is exact however hard you squeeze.",
-        "Squeeze hard enough and the sampled cloud gets too thin to describe your region honestly. When that happens this strip offers to resample — a fresh run inside your constraints — rather than draw a distribution out of a handful of dots.",
+        "Squeeze hard enough and the sampled cloud gets too thin to describe your region honestly. It says so here when that happens, and Settings offers to resample — a fresh run inside your constraints — rather than draw a distribution out of a handful of dots.",
       ],
       setup: "cap-demo",
     },
@@ -787,7 +1049,202 @@
     let seen = "1";
     try { seen = localStorage.getItem(TOUR_SEEN) ?? ""; } catch { /* storage disabled */ }
     autoOffered = true;
-    if (!seen) startTour();
+    // someone who opened a shared question came for that question — the tour
+    // resets the whole view to tell its own story
+    if (!seen && !pendingShare && !location.hash) startTour();
+  });
+
+  // ---- a shareable question -------------------------------------------------
+  // `?ds=` already names the CLOUD; the hash names the QUESTION being asked of it
+  // — view, cuts, budget, hidden axes, colour, metric, open facet. Everything in
+  // it is an input, never a result, so a link reproduces the screen by re-asking
+  // rather than by trusting numbers someone else's session computed.
+  interface Share {
+    view?: "map" | "coupling";
+    cuts?: { axis: string; min: number; max: number }[];
+    budget?: number;
+    hide?: string[];
+    color?: string;
+    metric?: DependenceMetric;
+    pair?: { x: string; y: string };
+    third?: string;
+  }
+  const num = (v: number) => String(+v.toPrecision(6));
+  function encodeShare(): string {
+    // built by hand rather than with URLSearchParams.toString(): that escapes the
+    // ":" ";" "~" separators, and a link people paste into chat should be legible
+    const enc = encodeURIComponent;
+    const q: string[] = [];
+    if (viewMode !== "coupling") q.push(`view=${viewMode}`);
+    if (brushConstraints.length)
+      q.push("cut=" + brushConstraints
+        .map((c) => `${enc(c.axis)}:${num(c.min)}:${num(c.max)}`).join(";"));
+    if (budgetOn) q.push(`budget=${num(budget)}`);
+    const hidden = (meta?.axes ?? []).filter((a) => dimEnabled[a] === false);
+    if (hidden.length) q.push("hide=" + hidden.map(enc).join(","));
+    if (field) q.push(`color=${enc(field)}`);
+    if (depMetric !== "dcor") q.push(`metric=${depMetric}`);
+    if (couplingPair) q.push(`pair=${enc(couplingPair.x)}~${enc(couplingPair.y)}`);
+    if (couplingPair && facetThird) q.push(`third=${enc(facetThird)}`);
+    return q.join("&");
+  }
+  function parseShare(hash: string): Share | null {
+    const q = new URLSearchParams(hash.replace(/^#/, ""));
+    if (![...q.keys()].length) return null;
+    const sh: Share = {};
+    const v = q.get("view");
+    if (v === "map" || v === "coupling") sh.view = v;
+    const cuts = (q.get("cut") ?? "").split(";").map((t) => t.split(":"))
+      .filter((t) => t.length === 3 && Number.isFinite(+t[1]) && Number.isFinite(+t[2]))
+      .map((t) => ({ axis: t[0], min: +t[1], max: +t[2] }));
+    if (cuts.length) sh.cuts = cuts;
+    const b = Number(q.get("budget"));
+    if (q.has("budget") && b > 0 && b < 1) sh.budget = b;
+    if (q.get("hide")) sh.hide = q.get("hide")!.split(",");
+    if (q.get("color")) sh.color = q.get("color")!;
+    const m = q.get("metric");
+    if (m === "mi" || m === "pearson" || m === "geom") sh.metric = m;
+    const pr = (q.get("pair") ?? "").split("~");
+    if (pr.length === 2 && pr[0] && pr[1]) sh.pair = { x: pr[0], y: pr[1] };
+    if (q.get("third")) sh.third = q.get("third")!;
+    return sh;
+  }
+  /** Re-ask a shared question. Everything is validated against THIS dataset's
+   *  axes — the hash is user-editable, and a link can outlive the polytope. */
+  async function applyShare(sh: Share) {
+    const axes = new Set(meta?.axes ?? []);
+    if (sh.view) viewMode = sh.view;
+    if (sh.metric) depMetric = sh.metric;
+    if (sh.budget != null && hasCost) budget = sh.budget;
+    if (sh.hide) {
+      const hide = sh.hide.filter((a) => axes.has(a));
+      if (axes.size - hide.length >= 2)
+        dimEnabled = Object.fromEntries([...axes].map((a) => [a, !hide.includes(a)]));
+    }
+    if (sh.color && (axes.has(sh.color) || (sh.color === "net_present_cost" && hasCost))) {
+      field = sh.color; loadColor();
+    }
+    if (sh.pair && axes.has(sh.pair.x) && axes.has(sh.pair.y) && sh.pair.x !== sh.pair.y) {
+      facetSel = { ...sh.pair }; couplingPair = { ...sh.pair };
+      if (sh.third && axes.has(sh.third)) facetThird = sh.third;
+    }
+    const cuts = (sh.cuts ?? []).filter((c) => axes.has(c.axis));
+    if (cuts.length) {
+      await tick();              // the rows must exist (and reflect `hide`) first
+      pcoords?.setBrushes(cuts);
+    }
+  }
+  // Captured before anything rewrites the URL; applied once the tool has data.
+  let pendingShare: Share | null =
+    typeof location === "undefined" ? null : parseShare(location.hash);
+  let shareReady = $state(false);
+  $effect(() => {
+    if (!started || !meta || !samples || !pcoords || !flexBase.length) return;
+    if (untrack(() => shareReady)) return;
+    const sh = pendingShare; pendingShare = null;
+    if (sh) untrack(() => { applyShare(sh); });
+    shareReady = true;
+  });
+  // keep the address bar on the current question (debounced: brushing is a stream)
+  $effect(() => {
+    if (!started || !shareReady) return;
+    const h = encodeShare();
+    const t = setTimeout(() => {
+      const url = new URL(location.href);
+      url.hash = h;
+      history.replaceState(null, "", url);
+    }, 250);
+    return () => clearTimeout(t);
+  });
+  let linkCopied = $state(false);
+  async function copyLink() {
+    const url = new URL(location.href);
+    url.hash = encodeShare();          // not the debounced one — it may be stale
+    history.replaceState(null, "", url);
+    try { await navigator.clipboard.writeText(url.toString()); }
+    catch { /* no clipboard permission: the address bar already carries it */ }
+    linkCopied = true;
+    setTimeout(() => (linkCopied = false), 1600);
+  }
+
+  // ---- take designs away: CSV -------------------------------------------------
+  // The tool ends in a decision made somewhere else — a spreadsheet, a model run,
+  // a slide. Without an export the only way out was reading numbers off a tooltip.
+  function downloadCSV(name: string, header: string[], rows: (string | number)[][]) {
+    const esc = (v: string | number) => {
+      const t = String(v);
+      return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+    };
+    const csv = [header, ...rows].map((r) => r.map(esc).join(",")).join("\n") + "\n";
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+  /** six significant figures: the upstream data does not carry sixteen */
+  const sig = (v: number) => +v.toPrecision(6);
+  const csvHeader = (lead: string) => {
+    const eps = costMeta?.epsilon ?? 0.1;
+    const cols = dispFields.map((f) => unitsByAxis[f] ? `${f} [${shortUnit(unitsByAxis[f])}]` : f);
+    return { eps, header: [lead, ...cols,
+      ...(hasCost ? [`cost [${shortUnit(costMeta?.unit ?? "")}]`, "cost premium [%]"] : [])] };
+  };
+  const fileStem = () =>
+    (meta?.dataset.name ?? "designs").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  /** the designs the views currently highlight (or all drawn ones) */
+  function exportSelection() {
+    const rows = viewSelected ?? dispValues.map((_, i) => i);
+    const { eps, header } = csvHeader("design");
+    downloadCSV(`${fileStem()}-${rows.length}-designs.csv`, header, rows.map((r) => [
+      inCandidates ? `cand${r}` : (subIndex ? subIndex[r] : r),
+      ...dispValues[r].map(sig),
+      ...(hasCost && dispCost[r] != null ? [sig(dispCost[r]), +(100 * eps * dispPremium[r]).toFixed(4)] : hasCost ? ["", ""] : []),
+    ]));
+  }
+  function exportPins() {
+    const { header } = csvHeader("pin");
+    // a pin's cost is not stored with it (the optimum and LP extremes are not
+    // rows of the cloud), so those two columns are left out rather than guessed
+    const h = hasCost ? header.slice(0, -2) : header;
+    downloadCSV(`${fileStem()}-pinned.csv`, h,
+      pins.map((p, i) => [`${String.fromCharCode(65 + i)} ${p.label}`, ...p.values.map(sig)]));
+  }
+
+  // ---- keyboard ---------------------------------------------------------------
+  // Esc peels back one layer at a time; 1 / 2 switch views. Never while typing,
+  // and never under the guided tour (it owns the screen while it is open).
+  function onKey(e: KeyboardEvent) {
+    const t = e.target as HTMLElement | null;
+    if (!started || tourOpen || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA")) {
+      if (e.key === "Escape") t.blur();
+      return;
+    }
+    if (e.key === "Escape") {
+      if (showSettings) showSettings = false;
+      else if (couplingFull) couplingFull = false;
+      else if (couplingPair) couplingPair = null;
+      else if (selected || brushConstraints.length) clearSelection();
+      else return;
+      e.preventDefault();
+    } else if (e.key === "1") viewMode = "coupling";
+    else if (e.key === "2") viewMode = "map";
+  }
+
+  // ---- what separates A from B ------------------------------------------------
+  // The radar shows two shapes; this says which levers actually differ, largest
+  // first, as a share of each lever's own near-optimal range.
+  const abDiff = $derived.by(() => {
+    if (pins.length < 2) return [];
+    const [a, b] = pins;
+    const baseBy = new Map(flexBase.map((r) => [r.axis, r]));
+    return dispFields.map((f, j) => {
+      const r = baseBy.get(f);
+      const span = r && r.min != null && r.max != null ? r.max - r.min : 0;
+      const d = (b.values[j] ?? 0) - (a.values[j] ?? 0);
+      return { axis: f, d, rel: span > 0 ? Math.abs(d) / span : 0 };
+    }).filter((x) => x.rel >= 0.02).sort((x, y) => y.rel - x.rel).slice(0, 4);
   });
 
   // ---- settings ----
@@ -799,8 +1256,10 @@
   // What the floating panels cover of the full-bleed map canvas. Mirrors the
   // layout custom properties on `.stage` — keep the two in step, or the cloud
   // will centre on the wrong window.
-  const RAIL_W = 348, EDGE = 16, BAR_H = 60;
-  const mapInset = { left: RAIL_W + EDGE * 2, top: BAR_H + EDGE, right: EDGE, bottom: EDGE };
+  const RAIL_W = 348, EDGE = 16, BAR_H = 60, TRAY_W = 264;
+  // the side panel is always there on the Map now, so the cloud centres on the
+  // window BETWEEN the rail and it instead of running under it
+  const mapInset = { left: RAIL_W + EDGE * 2, top: BAR_H + EDGE, right: TRAY_W + EDGE * 2, bottom: EDGE };
 
   let showSettings = $state(false);
 
@@ -838,7 +1297,8 @@
   });
   // Map overlay/projection popover. Mutually exclusive with Settings — both
   // anchor to the same top-left corner now that the graph is full-width.
-  let showLayers = $state(false);
+  // which half of the Map's side panel is showing
+  let trayTab = $state<"pins" | "layers">("pins");
   // per-dimension on/off (keyed by axis name; missing/true = enabled). Disabled
   // dimensions are hidden from the parallel coords, the Coupling matrix, the facet, and the color
   // pickers. The Map (PCA) projection always uses all technologies.
@@ -880,8 +1340,15 @@
       ...dp,
       axes: idx.map((i) => dp.axes[i]),
       dcor: sub(dp.dcor), mi: sub(dp.mi), pearson: sub(dp.pearson),
+      geom: dp.geom ? sub(dp.geom) : dp.geom,
     };
   });
+
+  // `geom` is null when the facets it reads are not all computed. The matrix used
+  // to fall back to dCor VALUES while the legend and caption still said "excluded
+  // area" — so the fallback is made here, on the metric itself, label included.
+  const effMetric = $derived<DependenceMetric>(
+    depMetric === "geom" && !depView?.geom ? "dcor" : depMetric);
 
   // ---- axis captions ----
   function topTechs(comp: number[], names: string[], k = 2): string {
@@ -1004,6 +1471,9 @@
   );
   const pcOverlay = $derived.by(() => {
     if (hoverPin !== null && pins[hoverPin]) return pins[hoverPin].values;
+    // the design under the cursor on the Map, traced through every row: the
+    // tooltip gives its numbers, this shows where each sits in its own range
+    if (hoverIdx !== null && dispValues[hoverIdx]) return dispValues[hoverIdx];
     if (pins.length >= 2 && morphT > 0) return lerp(pins[0].values, pins[1].values, morphT);
     if (pins.length >= 1 && pins.length < 2) return pins[0].values;
     return null;
@@ -1034,7 +1504,7 @@
   let couplingAxes = $state(true);
   // optimum tick on each Profiles row. Distinct from `showOptimum`, which is the
   // Map's ◯ overlay — the rows are in both views, so they need their own flag.
-  let showOptTicks = $state(false);
+
   // Same hierarchical clustering the Coupling matrix uses (see cluster.ts), so the
   // two views agree on what "next to each other" means.
   // Permutation of dispFields column indices; [] means canonical order.
@@ -1097,6 +1567,9 @@
   // are aligned to it, so the tooltip indexes by hoverRow directly. The original
   // design id (for the label) is recovered via subIndex.
   const hoverRow = $derived(hoverIdx);
+  // stage size, so the tooltip can flip to the other side of the cursor instead
+  // of running off the right/bottom edge (or under the pinned-designs tray)
+  let stageW = $state(0), stageH = $state(0);
   function onMove(e: MouseEvent) {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     mouse = [e.clientX - r.left, e.clientY - r.top];
@@ -1113,11 +1586,20 @@
   // they foreclose.
   type Consequence = { axis: string; kind: "force" | "include" | "limit"; text: string; mag: number };
   const consequences = $derived.by(() => {
-    if (!allConstraints.length || !meta || !flexBase.length) return null;
+    // A cost ceiling is a constraint like any other: it genuinely tightens the
+    // exact ranges (flexCur already carries them), so gating this on brushed
+    // constraints alone left a budget-only view saying nothing — and, because the
+    // limits strip renders inside this block, suppressed the `price` line too.
+    if ((!allConstraints.length && !budgetOn) || !meta || !flexBase.length) return null;
     if (!flexFeasible) return { infeasible: true, items: [] as Consequence[] };
     const baseBy = new Map(flexBase.map((r) => [r.axis, r]));
+    // "PV capped ≤ 5,483" under a brush on PV is the question read back, not a
+    // consequence of it — and it used to take the top slots, pushing what the cut
+    // actually forces elsewhere out of the strip.
+    const own = new Set(allConstraints.map((c) => c.axis));
     const items: Consequence[] = [];
     for (const cur of flexCur) {
+      if (own.has(cur.axis)) continue;
       if (cur.min == null || cur.max == null) continue;
       const base = baseBy.get(cur.axis);
       if (!base || base.min == null || base.max == null) continue;
@@ -1153,7 +1635,7 @@
   // Debounced + sequence-guarded: axis toggles arrive in bursts and the sweep
   // costs ~3.5 ms/sample, so out-of-order replies would clobber newer state.
   const subsetActive = $derived(nActive > 0 && nActive < (meta?.axes.length ?? 0));
-  let marginals = $state<Marginals | null>(null);
+  let marginals = $state.raw<Marginals | null>(null);
   let marginalBusy = $state(false);
   // The violins fall back to the full-space cloud when this fetch fails. That is
   // a DIFFERENT distribution, not a degraded one, so it has to be said out loud
@@ -1163,6 +1645,7 @@
   let marginalTimer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
     const axes = activeAxes, sub = subsetActive, cand = inCandidates;
+    const bud = budgetArg;                 // a tighter body is a different projection
     const my = ++marginalSeq;
     if (!sub || cand || !axes.length) {
       marginals = null; marginalBusy = false; marginalFailed = false;
@@ -1178,7 +1661,7 @@
     marginalBusy = true;
     marginalTimer = setTimeout(async () => {
       try {
-        const r = await getMarginals(axes);
+        const r = await getMarginals(axes, 1500, bud);
         if (my === marginalSeq) { marginals = r; marginalFailed = false; }
       } catch {
         if (my === marginalSeq) { marginals = null; marginalFailed = true; }
@@ -1213,19 +1696,52 @@
   // candidate mode dispValues IS the constrained region (hit-and-run run inside
   // it), so every row satisfies the constraints and the count is meaningless.
   const VOL_TRUST_K = 200; // below this many in-region samples, offer a resample
+  // Cheapest realization of each DISPLAYED design, as a fraction of the epsilon
+  // band. Candidates carry their own (the backend computes it for them exactly
+  // as it does for the base cloud), so they keep a hover cost too.
+  const dispPremium = $derived<number[]>(
+    candidates ? (candidates.cost_premium ?? []) : (samples?.cost_premium ?? []),
+  );
+  const dispCost = $derived<number[]>(
+    candidates ? (candidates.cost ?? []) : (samples?.cost ?? []));
+  /** rows the budget can afford — null when it is off (i.e. "everything") */
+  const affordable = $derived.by(() => {
+    if (!budgetOn || !dispPremium.length) return null;
+    const rows: number[] = [];
+    for (let i = 0; i < dispPremium.length; i++)
+      if (dispPremium[i] <= budget + 1e-12) rows.push(i);
+    return rows;
+  });
+  /** What the Map and the Profiles highlight. A ceiling reads exactly like a
+   *  lasso over the designs you can afford, so it goes through the same channel
+   *  — and combines with a real selection by intersection rather than replacing
+   *  it (two questions asked at once must not answer only the newer one). */
+  const viewSelected = $derived.by(() => {
+    const aff = affordable;
+    if (!aff) return selected;
+    if (!selected) return aff;
+    const keep = new Set(aff);
+    return selected.filter((i) => keep.has(i));
+  });
+
   const inRegion = $derived.by(() => {
     const cons = allConstraints;
     const rows = samples?.values ?? [];
     const flds = samples?.fields ?? [];
+    // the BASE cloud's premiums, like the rows: `dispPremium` is the candidates'
+    // in candidate mode, which would index the wrong set of designs
+    const prem = samples?.cost_premium ?? [], cap = budgetOn ? budget : Infinity;
     const n = rows.length;
-    if (!cons.length || !n) return null;
+    if ((!cons.length && !budgetOn) || !n) return null;
     const cols = cons
       .map((c) => ({ j: flds.indexOf(c.axis), min: c.min, max: c.max }))
       .filter((c) => c.j >= 0);
-    if (!cols.length) return null;
+    if (!cols.length && !budgetOn) return null;
     let k = 0;
-    for (const row of rows) {
-      let ok = true;
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      let ok = cap === Infinity || (prem[r] ?? 0) <= cap + 1e-12;
+      if (!ok) continue;
       for (const c of cols) {
         const v = row[c.j];
         if (c.min != null && v < c.min) { ok = false; break; }
@@ -1236,7 +1752,16 @@
     return { k, n };
   });
 
+  /** the cloud is too sparse to describe the current region — the one case the
+   *  base sample genuinely cannot show, and the only reason to generate. Derived
+   *  here rather than inside the strip because the ACTION lives in Settings now. */
+  const underSampled = $derived(
+    !!inRegion && inRegion.k < VOL_TRUST_K && !consequences?.infeasible
+    && !inCandidates);
+
 </script>
+
+<svelte:window onkeydown={onKey} />
 
 {#if restoring}
   <div class="restoring">restoring your dataset…</div>
@@ -1245,7 +1770,8 @@
            oncancel={resumeMeta ? resumeSession : null}
            currentName={resumeMeta?.dataset.name ?? null} />
 {:else}
-<div class="stage" role="presentation" onmousemove={onMove}>
+<div class="stage" role="presentation" onmousemove={onMove}
+     bind:clientWidth={stageW} bind:clientHeight={stageH}>
   <!-- top bar -->
   <header class="hud panel topbar">
     <!-- Left = who you are and what is loaded. This used to be the wordmark plus
@@ -1262,8 +1788,10 @@
       </button>
     </div>
     <div class="seg view-seg" data-tour="views">
-      <button class:active={viewMode === "coupling"} onclick={() => (viewMode = "coupling")}>Coupling</button>
-      <button class:active={viewMode === "map"} onclick={() => (viewMode = "map")}>Map</button>
+      <button class:active={viewMode === "coupling"} title="how the levers constrain each other (1)"
+              onclick={() => (viewMode = "coupling")}>Coupling</button>
+      <button class:active={viewMode === "map"} title="the design cloud, projected (2)"
+              onclick={() => (viewMode = "map")}>Map</button>
     </div>
     <!-- Right = the view's own context, then the two global actions. The Map's
          gestures are invisible affordances on a WebGL canvas, so a short reminder
@@ -1271,14 +1799,28 @@
          carries its own title, metric toggle, colour legend and per-pair caption,
          so it was a paragraph restating the panel below it. -->
     <div class="bar-right">
+      <!-- A tightened budget changes what every view below means, so it cannot
+           live only inside Settings: this chip is the standing reminder, and it
+           is the way back to the control. -->
+      {#if budgetOn}
+        <button class="budget-chip" onclick={() => (showSettings = true)}
+                title="a cost ceiling is active — every exact range, facet and generated design is computed on this smaller body. Click to change it.">
+          budget +{budgetPct.toFixed(1)}%
+        </button>
+      {/if}
       {#if proj && viewMode === "map"}
         <span class="topbar-hint">
-          {mode === "select" ? "drag to lasso-select" : "scroll zoom · drag pan · click to pin"}{#if isStar} · drag ◯ to rotate{/if}{#if !isMetric} · {method.toUpperCase()} is non-metric{/if}
+          {mapDisplay === "density" ? "scroll zoom · drag pan · click for a design there"
+            : mode === "select" ? "drag to lasso-select" : "scroll zoom · drag pan · click to pin"}{#if isStar} · drag ◯ to rotate{/if}{#if !isMetric} · {method.toUpperCase()} is non-metric{/if}
         </span>
       {/if}
+      <button class="share-btn" class:done={linkCopied} onclick={copyLink}
+              title="copy a link to this exact question — view, cuts, budget and hidden axes. Whoever opens it sees what you see.">
+        {linkCopied ? "✓ link copied" : "share"}
+      </button>
       <button class="icon-btn" class:on={showSettings} title="settings"
               aria-label="settings"
-              onclick={() => { showSettings = !showSettings; if (showSettings) showLayers = false; }}>⚙</button>
+              onclick={() => (showSettings = !showSettings)}>⚙</button>
       <button class="icon-btn" class:on={tourOpen} title="guided walkthrough"
               aria-label="guided walkthrough" onclick={startTour}>?</button>
     </div>
@@ -1297,11 +1839,58 @@
         <button class="cpl-close" aria-label="close settings" onclick={() => (showSettings = false)}>✕</button>
       </div>
 
+      {#if hasCost}
+        <!-- Cost is a derived readout, so it gets a control rather than a row:
+             the ceiling is a CONSTRAINT (it shrinks the body every LP solves
+             over), which is why it sits above the display settings. Only a
+             ceiling is offered — a cost floor is not convex-representable. -->
+        <div class="set-sect">
+          <div class="set-label">
+            <span>Budget</span>
+            <span class="set-actions">
+              <button class="link" onclick={() => (budget = 1)} disabled={!budgetOn}>reset</button>
+            </span>
+          </div>
+          <label class="range-row" title="cap the cost of the designs you explore. This is a real constraint: the exact ranges, the facet and generated designs all shrink with it.">
+            <input type="range" min="0.02" max="1" step="0.02" bind:value={budget} />
+            <span class="range-val">+{budgetPct.toFixed(1)}%</span>
+          </label>
+          <span class="muted small">
+            {#if budgetOn}
+              keeping designs within <strong>+{budgetPct.toFixed(1)}%</strong> of the
+              cost optimum{#if affordable}, <strong>{affordable.length.toLocaleString()}</strong>
+              of {dispPremium.length.toLocaleString()} drawn designs{/if}. Every exact
+              range and facet is recomputed on the smaller body.
+            {:else}
+              the whole near-optimal space: everything within
+              <strong>+{(100 * (costMeta?.epsilon ?? 0.1)).toFixed(0)}%</strong> of the
+              cheapest system. Drag to spend less.
+            {/if}
+          </span>
+          <!-- Squeezing the budget is the fastest way to leave the cloud behind
+               (the optimum is a single point no sample lands on), so the offer to
+               resample belongs here rather than under a rule in the rail, where it
+               was nearly invisible. -->
+          {#if underSampled}
+            <button class="wide resample" onclick={generateNow} disabled={generating}>
+              {generating ? "sampling…"
+                : `only ${inRegion!.k.toLocaleString()} designs land here — resample the region`}
+            </button>
+            <span class="muted small">
+              runs a fresh hit-and-run inside your constraints, so the distributions
+              describe the region instead of the handful of designs that fell in it.
+            </span>
+          {/if}
+          {#if genMsg}<span class="muted small warn-text">⚠ {genMsg}</span>{/if}
+        </div>
+      {/if}
+
       <div class="set-sect">
         <div class="set-label"><span>Color by</span></div>
         <select bind:value={field} onchange={loadColor}>
           <option value="">— none —</option>
           {#each activeAxes as a}<option value={a}>{short(a)}</option>{/each}
+          {#if hasCost}<option value="net_present_cost">cost</option>{/if}
         </select>
         <span class="muted small">encodes one technology as colour across every view.</span>
       </div>
@@ -1395,11 +1984,16 @@
         <DependenceMatrix
           dep={depView}
           pairs={shadowPairs}
-          metric={depMetric}
+          metric={effMetric}
           {showShapes}
           {gapEps}
+          activePair={couplingPair}
+          onhoverpair={(p) => (hotAxes = p ?? [])}
           onmetric={(m) => (depMetric = m)}
-          onpair={(x, y) => { facetSel = { x, y }; couplingPair = { x, y }; }}
+          onpair={(x, y) => { facetSel = { x, y }; couplingPair = { x, y }; facetThird = null; }}
+          triples={triplesData}
+          activeThird={facetThird}
+          ontriple={(t) => { facetSel = { x: t.x, y: t.y }; couplingPair = { x: t.x, y: t.y }; facetThird = t.z; }}
         />
       </div>
       {#if couplingPair}
@@ -1437,9 +2031,17 @@
                 colorMin={dispColorMin}
                 colorMax={dispColorMax}
                 constraints={allConstraints}
-                selected={candidates ? null : selected}
+                budget={budgetArg}
+                selected={candidates ? null : viewSelected}
                 selectPair={facetSel}
                 {shadowPairs}
+                units={unitsByAxis}
+                {showOptimum}
+                third={facetThird}
+                onthird={(z) => (facetThird = z)}
+                oncut={(cut) => onFacetBox([cut], [cut.axis])}
+                onbox={(cuts) => couplingPair && onFacetBox(cuts, cuts ? cuts.map((c) => c.axis) : [couplingPair.x, couplingPair.y])}
+                pins={inCandidates ? [] : pins.map((p, i) => ({ letter: String.fromCharCode(65 + i), color: pinColors[i], values: p.values }))}
                 onconsumepair={() => (facetSel = null)}
               />
             </div>
@@ -1456,6 +2058,13 @@
       <ScatterGL
         inset={mapInset}
         bind:this={scatter}
+        frame={mapGeom?.coast ?? null}
+        outlines={mapOutlines}
+        display={mapDisplay}
+        densityGrid={mapDensity}
+        visible={budgetOn && !inCandidates ? affordable : null}
+        onprobe={designAt}
+        onring={(lv) => (budget = budgetOn && Math.abs(budget - lv) < 1e-6 ? 1 : lv)}
         {themeTick}
         points={dispPoints}
         color={dispColorValues}
@@ -1466,17 +2075,17 @@
         showClusters={showClusters && !inCandidates && !isStar}
         compass={compassArrows}
         showCompass={showCompass && !isStar}
-        {showDensity}
+        showDensity={mapDisplay === "density"}
         spokes={spokeMarkers}
         {showSpokes}
         pins={pins.map((p, i) => ({ id: p.id, letter: String.fromCharCode(65 + i), point: pinPoints[i], color: pinColors[i] }))}
         path={morphPath}
         walkChains={inCandidates ? 0 : 4}
         walkActive={walkOn && !inCandidates}
-        {selected}
-        {mode}
+        selected={viewSelected}
+        mode={mapDisplay === "density" ? "pan" : mode}
         onhover={(i) => (hoverIdx = i)}
-        onselect={(idx) => { clearBrushConstraints(); selected = idx.length ? idx : null; simPin = null; }}
+        onselect={onMapSelect}
         onpin={pinRow}
         onspoke={pinExtreme}
         draggableMarkers={isStar && !inCandidates}
@@ -1487,7 +2096,51 @@
     <div class="map-labels">
       <div class="ylabel">{axisLabel(1)}</div>
       <div class="xlabel">{axisLabel(0)}</div>
+      <!-- Key for the exact polygons. Only what is currently drawn gets an entry,
+           and the swatches are the marks themselves (solid / dashed / filled). -->
+      {#if mapOutlines.length}
+        <div class="map-key">
+          {#if mapDisplay === "density"}
+            <span title="how many complete designs land on each spot{questionSet ? ' — estimated inside your constraints, so nothing drawn violates them' : ''}. Dense = many ways to build it; faint = few.">
+              <svg viewBox="0 0 20 8" aria-hidden="true">
+                <rect x="1" y="1" width="6" height="6" fill="var(--accent)" fill-opacity="0.15" />
+                <rect x="7" y="1" width="6" height="6" fill="var(--accent)" fill-opacity="0.35" />
+                <rect x="13" y="1" width="6" height="6" fill="var(--accent)" fill-opacity="0.6" />
+              </svg>{regionBusy ? "sampling your region…" : questionSet ? "designs within your region" : mapDensity ? "density of designs" : "estimating density…"}
+            </span>
+          {/if}
+          {#if showCoast}
+            <span title="computed by linear programs on the polytope — the dots thin out before they reach it">
+              <svg viewBox="0 0 20 8" aria-hidden="true"><line x1="1" y1="4" x2="19" y2="4" stroke="var(--tick)" stroke-width="1.5" /></svg>exact boundary
+            </span>
+          {/if}
+          {#if showRings && hasCost && mapGeom?.rings.length}
+            <span title="outside a contour, no design at all can be built for that money; inside, some design can. Click a label to make it your budget.">
+              <svg viewBox="0 0 20 8" aria-hidden="true"><line x1="1" y1="4" x2="19" y2="4" stroke="var(--amber-line)" stroke-dasharray="4 3" /></svg>reachable within +x%
+            </span>
+          {/if}
+          {#if mapRegion}
+            <span title="the exact outline of the space under your constraints{budgetOn ? ' and budget' : ''}">
+              <svg viewBox="0 0 20 8" aria-hidden="true"><rect x="1" y="1" width="18" height="6" rx="1" fill="color-mix(in srgb, var(--accent) 18%, transparent)" stroke="var(--accent)" /></svg>your region
+            </span>
+          {/if}
+        </div>
+      {/if}
     </div>
+    <!-- The region is drawn exactly, so a thin cloud inside it is visibly a gap in
+         the SAMPLE, not in the space — and the fix belongs next to the gap. (The
+         same action stays in Settings › Budget for the Coupling view.) -->
+    {#if mapNote}
+      <div class="hud panel fill-banner note">{mapNote}</div>
+    {:else if mapDisplay === "points" && underSampled && inRegion}
+      <div class="hud panel fill-banner">
+        <span>only <strong>{inRegion.k.toLocaleString()}</strong> sampled
+          {inRegion.k === 1 ? "design lands" : "designs land"} in your region</span>
+        <button class="link" onclick={generateNow} disabled={generating}>
+          {generating ? "sampling…" : "fill it with fresh designs"}
+        </button>
+      </div>
+    {/if}
   {/if}
 
   <!-- shown in every view: it carries the only way back out of candidate mode -->
@@ -1506,7 +2159,8 @@
 
   <!-- tooltip floats above every panel -->
   {#if hoverRow !== null && dispValues[hoverRow]}
-    <div class="tooltip" style="left:{mouse[0] + 14}px; top:{mouse[1] + 14}px">
+    <div class="tooltip" class:flip-x={mouse[0] > stageW - 250} class:flip-y={mouse[1] > stageH - 250}
+         style="left:{mouse[0]}px; top:{mouse[1]}px">
       <div class="tt-title">{inCandidates ? "candidate" : "design"} #{!inCandidates && subIndex ? subIndex[hoverRow] : hoverRow}</div>
       {#each dispFields as f, j}
         <div class="tt-row">
@@ -1514,89 +2168,126 @@
           <span>{fmt(dispValues[hoverRow][j])} <em>{shortUnit(unitsByAxis[f])}</em></span>
         </div>
       {/each}
+      <!-- Cost last and ruled off: it is not one of the nine choices, it is what
+           the cheapest way of building them comes to. -->
+      {#if dispCost[hoverRow] != null}
+        <div class="tt-row cost">
+          <span>cost</span>
+          <span>+{(100 * (costMeta?.epsilon ?? 0.1) * dispPremium[hoverRow]).toFixed(2)}%
+            <em>{fmt(dispCost[hoverRow])} {shortUnit(costMeta?.unit ?? "")}</em></span>
+        </div>
+      {/if}
     </div>
   {/if}
 
-  <!-- Map-only controls. These used to be the bulk of the left rail; they only
-       ever apply to the scatter, so they live on it now. -->
+
+
+  <!-- The Map's ONE side panel: what you pinned, and how the map is drawn. They
+       were a floating "layers" button in one corner and a tray in the other,
+       offset by 40px for a button that had since moved — two boxes, neither
+       aligned with anything. One box, top-aligned with the Profiles rail. -->
   {#if viewMode === "map"}
-    <button class="map-tool" class:on={showLayers} title="projection & overlays"
-            onclick={() => { showLayers = !showLayers; if (showLayers) showSettings = false; }}>
-      ▤ layers
-    </button>
-    {#if showLayers}
-      <div class="layers-pop hud panel">
-        <div class="settings-head">
-          <span>Layers</span>
-          <button class="cpl-close" aria-label="close layers" onclick={() => (showLayers = false)}>✕</button>
-        </div>
+    <section class="hud panel tray">
+      <div class="seg tray-tabs">
+        <button class:active={trayTab === "pins"} onclick={() => (trayTab = "pins")}>
+          Pinned{pins.length ? ` · ${pins.length}` : ""}
+        </button>
+        <button class:active={trayTab === "layers"} onclick={() => (trayTab = "layers")}>Layers</button>
+      </div>
 
+      {#if trayTab === "layers"}
         <div class="set-sect">
-          <label class="row-label">Projection
-            <select bind:value={method} onchange={onMethodChange}>
-              {#each meta?.methods ?? ["pca"] as m}<option value={m}>{m.toUpperCase()}</option>{/each}
-              <option value="star">STAR ✦ (drag anchors)</option>
-            </select>
-          </label>
-          {#if isStar}
-            <div class="star-box">
-              {#if normTech && starAnchors.length}
-                <StarWheel
-                  anchors={starAnchors}
-                  labels={techLabels}
-                  {touring}
-                  onchange={(a) => (starAnchors = a)}
-                  ontour={toggleTour}
-                  onresetPca={() => (starAnchors = pcaAnchors())}
-                  onresetCircle={() => (starAnchors = circleAnchors())}
-                />
-              {:else}
-                <span class="muted small">loading normalized samples…</span>
-              {/if}
-            </div>
+        <label class="row-label">Projection
+          <select bind:value={method} onchange={onMethodChange}>
+            {#each meta?.methods ?? ["pca"] as m}<option value={m}>{m.toUpperCase()}</option>{/each}
+            <option value="star">STAR ✦ (drag anchors)</option>
+          </select>
+        </label>
+        {#if isStar}
+          <div class="star-box">
+            {#if normTech && starAnchors.length}
+              <StarWheel
+                anchors={starAnchors}
+                labels={techLabels}
+                {touring}
+                onchange={(a) => (starAnchors = a)}
+                ontour={toggleTour}
+                onresetPca={() => (starAnchors = pcaAnchors())}
+                onresetCircle={() => (starAnchors = circleAnchors())}
+              />
+            {:else}
+              <span class="muted small">loading normalized samples…</span>
+            {/if}
+          </div>
+        {/if}
+      </div>
+
+      <div class="set-sect">
+        <div class="set-label"><span>Show designs as</span></div>
+        <div class="seg">
+          <button class:active={mapDisplay === "density"} onclick={() => { mapDisplay = "density"; mode = "pan"; }}
+                  title="how many complete designs land on each spot. Click anywhere to get a real design there.">Density</button>
+          <button class:active={mapDisplay === "points"} onclick={() => (mapDisplay = "points")}
+                  title="every sampled design as a dot: hover for its values, click to pin it, lasso to select">Points</button>
+        </div>
+        <span class="muted small">
+          {#if mapDisplay === "density"}
+            darker = more complete designs land there, i.e. more freedom left in the
+            other levers. Click the map to get the cheapest design at that spot.
+          {:else}
+            the sampled designs themselves. Hover one for its values, click to pin it.
           {/if}
-        </div>
+        </span>
+      </div>
 
-        <div class="set-sect">
-          <div class="set-label"><span>Overlays</span></div>
-          <label class="check"><input type="checkbox" bind:checked={showOptimum} /> cost optimum ◯</label>
-          <label class="check"><input type="checkbox" bind:checked={showClusters} /> region labels</label>
-          <label class="check"><input type="checkbox" bind:checked={showDensity} /> option topography</label>
-          <label class="check" class:dis={method !== "pca"}>
-            <input type="checkbox" bind:checked={showCompass} disabled={method !== "pca"} /> tech compass
-          </label>
-          <label class="check" class:dis={method !== "pca" || inCandidates}>
-            <input type="checkbox" bind:checked={showSpokes} disabled={method !== "pca" || inCandidates} /> extreme designs
-          </label>
-          <label class="check" class:dis={inCandidates}>
-            <input type="checkbox" bind:checked={walkOn} disabled={inCandidates} /> sampler walk
-          </label>
-        </div>
+      <div class="set-sect">
+        <div class="set-label"><span>Overlays</span></div>
+        <label class="check"><input type="checkbox" bind:checked={showOptimum} /> cost optimum ◯</label>
+        <label class="check"><input type="checkbox" bind:checked={showClusters} /> region labels</label>
+        <label class="check" title="the exact edge of the near-optimal space in this projection — computed by linear programs, not traced from the dots">
+          <input type="checkbox" bind:checked={showCoast} /> exact boundary</label>
+        {#if hasCost}
+          <label class="check" title="nested outlines of what is reachable within a cost ceiling. Click a contour's label to make it your budget.">
+            <input type="checkbox" bind:checked={showRings} /> cost contours</label>
+        {/if}
 
-        <div class="set-sect">
+        <label class="check" class:dis={method !== "pca"}>
+          <input type="checkbox" bind:checked={showCompass} disabled={method !== "pca"} /> tech compass
+        </label>
+        <label class="check" class:dis={method !== "pca" || inCandidates}>
+          <input type="checkbox" bind:checked={showSpokes} disabled={method !== "pca" || inCandidates} /> extreme designs
+        </label>
+        <label class="check" class:dis={inCandidates}>
+          <input type="checkbox" bind:checked={walkOn} disabled={inCandidates} /> sampler walk
+        </label>
+      </div>
+
+      <div class="set-sect">
+        <!-- a lasso selects DOTS, so it only exists where dots are drawn -->
+        {#if mapDisplay === "points"}
           <div class="set-label"><span>Drag mode</span></div>
           <div class="seg">
             <button class:active={mode === "pan"} onclick={() => (mode = "pan")}>Pan</button>
             <button class:active={mode === "select"} onclick={() => (mode = "select")}>Select</button>
           </div>
-          <button class="wide" onclick={() => scatter?.reset()}>Reset view</button>
+        {/if}
+        <button class="wide" onclick={() => scatter?.reset()}>Reset view</button>
+      </div>
+      {:else}
+        <div class="tray-head">
+          <!-- a how-to while the board is empty, a count once it is not -->
+          <span class="muted small">
+            {#if pins.length}{pins.length} of 6 pinned
+            {:else if mapDisplay === "density"}click the map for a design at that spot
+            {:else}click a point (or an extreme ◇) to pin it{/if}
+          </span>
+          <span class="tray-actions">
+            {#if pins.length}
+              <button class="link" onclick={exportPins} title="download the pinned designs as CSV">csv</button>
+            {/if}
+            <button class="link" onclick={pinOptimum} title="pin the cost optimum">+ optimum</button>
+          </span>
         </div>
-      </div>
-    {/if}
-  {/if}
-
-
-  <!-- pinned designs (graph top-right, under the ▤ layers button): radar glyphs, A→B morph -->
-  {#if viewMode === "map" && (pins.length || proj?.optimum)}
-    <section class="hud panel tray">
-      <div class="tray-head">
-        <span>Pinned designs</span>
-        <button class="link" onclick={pinOptimum} title="pin the cost optimum">+ optimum</button>
-      </div>
-
-      {#if !pins.length}
-        <span class="muted small">click a point (or an extreme ◇) to pin it</span>
-      {/if}
 
       {#each pins as p, i (p.id)}
         <div
@@ -1609,8 +2300,15 @@
           <div class="card-head">
             <span class="badge">{String.fromCharCode(65 + i)}</span>
             <span class="card-label">{p.label}</span>
-            <button class="x" onclick={() => removePin(i)}>×</button>
+            <!-- in the head, not under the radar: a row of its own per card is
+                 what pushed the A→B block off the bottom of the tray -->
+            <button class="mini" class:active={simPin === p.id} onclick={() => findSimilar(p)}
+                    title="highlight the 250 designs closest to this one">
+              {simPin === p.id ? "clear similar" : "similar"}
+            </button>
+            <button class="x" aria-label="unpin" onclick={() => removePin(i)}>×</button>
           </div>
+          {#if p.note}<div class="card-note">{p.note}</div>{/if}
           <div class="card-body">
             <RadarGlyph
               values={techValues(p)}
@@ -1619,11 +2317,6 @@
               color={pinColors[i]}
               size={92}
             />
-            <div class="card-actions">
-              <button class="mini" class:active={simPin === p.id} onclick={() => findSimilar(p)}>
-                {simPin === p.id ? "clear similar" : "similar"}
-              </button>
-            </div>
           </div>
         </div>
       {/each}
@@ -1649,8 +2342,21 @@
               </span>
             </div>
           {/if}
+          {#if abDiff.length}
+            <div class="ab-diff" title="the levers that differ most between A and B, as a share of each lever's own near-optimal range">
+              <div class="ab-lead">going from A to B</div>
+              {#each abDiff as d}
+                <div class="ab-row">
+                  <span class="ab-axis">{short(d.axis)}</span>
+                  <span class="ab-bar"><i class:neg={d.d < 0} style="width:{Math.min(100, d.rel * 100).toFixed(0)}%"></i></span>
+                  <span class="ab-val">{d.d > 0 ? "+" : "−"}{fmt(Math.abs(d.d))} <em>{shortUnit(unitsByAxis[d.axis])}</em></span>
+                </div>
+              {/each}
+            </div>
+          {/if}
           <span class="muted small">every point on this path is a feasible near-optimal design (convexity ✓)</span>
         </div>
+      {/if}
       {/if}
     </section>
   {/if}
@@ -1683,8 +2389,8 @@
           <label class="check small" title="order rows so strongly-coupled ones (distance correlation) are adjacent">
             <input type="checkbox" bind:checked={couplingAxes} /> coupled order
           </label>
-          <label class="check small" title="mark the cost-optimal value on each row (white tick)">
-            <input type="checkbox" bind:checked={showOptTicks} /> optimum
+          <label class="check small" title="mark the cost optimum: a tick on each row, the dot on the facet, ◯ on the Map">
+            <input type="checkbox" bind:checked={showOptimum} /> optimum
           </label>
         </span>
       </div>
@@ -1701,8 +2407,11 @@
           {inCandidates}
           trustK={VOL_TRUST_K}
           onresample={generateNow}
-          selectedCount={selected?.length ?? null}
+          selectedCount={viewSelected?.length ?? null}
+          selectionClearable={selected != null}
+          budgetNote={budgetOn ? `within +${budgetPct.toFixed(1)}% of optimal` : null}
           onclearselection={clearSelection}
+          onexport={exportSelection}
         />
       </div>
 
@@ -1725,13 +2434,14 @@
           {flexBase}
           optimum={optimumByAxis}
           units={unitsByAxis}
-          showOptimum={showOptTicks}
+          {showOptimum}
           {flexFeasible}
           {flexBusy}
           marginalValues={pcMarginals}
           {marginalBusy}
           {theme}
-          {selected}
+          hotAxes={viewMode === "coupling" ? hotAxes : []}
+          selected={viewSelected}
           onbrush={(rows, cons) => { selected = rows; brushConstraints = cons; simPin = null; }}
         />
       </div>
@@ -1740,7 +2450,8 @@
            the very bottom, below a static legend — which buried the one block
            here that responds to what you just did. -->
       <div class="lim-slot">
-        <ConsequenceStrip variant="limits" {consequences} {flexBusy} />
+        <ConsequenceStrip variant="limits" {consequences} {flexBusy}
+                          {price} costUnit={costMeta?.unit ?? ""} />
       </div>
 
       <!-- Key for the marks drawn on each row. Swatches are mini-SVGs of the real
@@ -1773,7 +2484,7 @@
                   fill="color-mix(in srgb, var(--accent) 18%, transparent)" stroke="var(--accent)" />
           </svg>your cut
         </span>
-        {#if showOptTicks}
+        {#if showOptimum}
           <span class="k" title="the cost-optimal value for this technology">
             <svg viewBox="0 0 22 10" aria-hidden="true">
               <line x1="11" y1="0.5" x2="11" y2="9.5" stroke="var(--tick)" stroke-width="2" opacity="0.85" />
@@ -1863,12 +2574,21 @@
     color: var(--muted); cursor: pointer;
   }
   .icon-btn:hover { background: var(--s-09); color: var(--fg); border-color: var(--b-20); }
+  /* a word, not an icon: there is no glyph for "copy a link to this question"
+     that reads at 16px, and it is the one bar action whose result is invisible */
+  .share-btn {
+    flex: none; height: 32px; padding: 0 12px; border-radius: 9px;
+    font-size: 11.5px; line-height: 1; white-space: nowrap;
+    background: var(--s-05); border: 1px solid transparent;
+    color: var(--muted); cursor: pointer;
+  }
+  .share-btn:hover { background: var(--s-09); color: var(--fg); border-color: var(--b-20); }
+  .share-btn.done { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
   .icon-btn.on { border-color: var(--accent); color: var(--accent); background: var(--s-05); }
 
-  /* Anchored under its own button, which now lives at the bar's right end. It
-     shares that corner with `.layers-pop` — harmless, because showSettings and
-     showLayers are mutually exclusive — and covers the `▤ layers` button while
-     open, which is fine for a transient panel the user just asked for. */
+  /* Anchored under its own button at the bar's right end. On the Map it opens
+     over the side panel (same width, same corner) — fine for a transient panel
+     the user just asked for. */
   .settings-pop {
     top: calc(var(--bar-h) + 8px); right: var(--edge); width: 264px; z-index: 7;
     display: flex; flex-direction: column; gap: 14px; padding: 14px 16px;
@@ -1961,25 +2681,21 @@
     font-size: 12px; color: var(--accent); white-space: nowrap; pointer-events: none;
   }
 
-  /* Map projection + overlay popover, anchored under its own button. Shares the
-     .settings-pop corner, so the two are mutually exclusive (see showLayers). */
-  /* graph's top-right corner — the rail owns the left edge, and the compare tray
-     takes the graph's top-left */
-  .map-tool {
-    position: absolute; z-index: 6;
-    top: var(--graph-top); right: var(--edge);
-    font-size: 11px; padding: 5px 12px; border-radius: 8px;
-    background: var(--panel-glass); border: 1px solid var(--b-12);
-    color: var(--muted); cursor: pointer;
+  .tray .wide { width: 100%; margin-top: 2px; }
+  /* the region resample: accent, because it is the one control in Settings that
+     changes what the data IS rather than how it is shown */
+  .settings-pop .wide.resample {
+    width: 100%; margin-top: 4px; padding: 6px 8px; border-radius: 7px;
+    font-size: 11px; line-height: 1.3; text-align: left; cursor: pointer;
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+    color: var(--accent);
   }
-  .map-tool.on { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
-  .layers-pop {
-    top: calc(var(--graph-top) + 40px); right: var(--edge);
-    width: 244px; z-index: 6;
-    display: flex; flex-direction: column; gap: 14px; padding: 14px 16px;
-    max-height: calc(100% - var(--graph-top) - 60px); overflow-y: auto;
+  .settings-pop .wide.resample:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
   }
-  .layers-pop .wide { width: 100%; margin-top: 2px; }
+  .settings-pop .wide.resample:disabled { opacity: 0.6; cursor: default; }
+  .warn-text { color: var(--warn); }
   .row-label { gap: 6px; font-size: 11px; color: var(--muted); }
   .check { flex-direction: row; align-items: center; gap: 6px; color: var(--fg); }
   .check.dis { opacity: 0.45; }
@@ -2004,23 +2720,39 @@
     transform: translateX(-50%); z-index: 5;
     display: flex; align-items: center; gap: 14px; padding: 8px 14px; font-size: 13px;
   }
+  .fill-banner {
+    bottom: 44px; left: calc((var(--graph-left) + 100% - 264px - var(--edge) * 2) / 2);
+    transform: translateX(-50%); z-index: 5;
+    display: flex; align-items: center; gap: 12px; padding: 7px 14px;
+    font-size: 12px; white-space: nowrap; border-radius: 999px;
+  }
+  .map-key {
+    position: absolute; left: 22px; bottom: 0;
+    display: flex; flex-direction: column; gap: 3px;
+    font-size: 10.5px; color: var(--muted); pointer-events: auto;
+    /* opaque: it sits over the boundary and contour lines in the corner */
+    background: var(--panel-solid); border: 1px solid var(--b-08);
+    border-radius: 8px; padding: 5px 9px;
+  }
+  .map-key span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .map-key svg { width: 20px; height: 8px; flex: none; overflow: visible; }
   .gen-banner .dot {
     display: inline-block; width: 8px; height: 8px; border-radius: 50%;
     background: var(--accent); margin-right: 7px; box-shadow: 0 0 8px var(--accent);
   }
 
-  /* Pinned designs: the graph's top-RIGHT, directly under the ▤ layers button and
-     sharing its right edge, so the two read as one column of map controls instead
-     of one floating in each top corner. `.layers-pop` opens into the same slot and
-     covers the tray while open — fine, it is a transient menu, and the two buttons
-     that open them are mutually exclusive anyway. */
+  /* Top-aligned with the Profiles rail and the same width as Settings, which
+     opens over it. `App.TRAY_W` mirrors the width for the map inset. */
   .tray {
-    top: calc(var(--graph-top) + 40px); right: var(--edge); width: 244px;
-    max-height: calc(100% - var(--graph-top) - var(--edge) - 48px);
+    top: var(--graph-top); right: var(--edge); width: 264px;
+    max-height: calc(100% - var(--graph-top) - var(--edge));
     overflow-y: auto; z-index: 3;
-    display: flex; flex-direction: column; gap: 10px; padding: 12px 14px;
+    display: flex; flex-direction: column; gap: 12px; padding: 14px 16px;
   }
-  .tray-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--fg); font-weight: 600; }
+  .tray-tabs { flex: none; }
+  .tray-tabs button { padding: 5px 0; font-size: 12px; }
+  .tray-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+  .tray-head .muted { line-height: 1.3; }
   .card {
     border: 1px solid var(--b-08); border-left: 3px solid var(--pc);
     border-radius: 10px; padding: 8px 10px;
@@ -2035,8 +2767,8 @@
   .card-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .x { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 14px; padding: 0 2px; }
   .x:hover { color: var(--danger); }
-  .card-body { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
-  .card-actions { display: flex; flex-direction: column; gap: 6px; }
+  /* the labelled radar takes the card's full width */
+  .card-body { display: flex; justify-content: center; margin-top: 2px; }
   .mini {
     font-size: 11px; padding: 3px 8px; border-radius: 6px;
   }
@@ -2046,6 +2778,18 @@
   .morph input[type="range"] { width: 100%; accent-color: var(--accent); }
   .morph-glyph { display: flex; flex-direction: column; align-items: center; gap: 2px; }
   .morph-cap { text-align: center; }
+  .card-note { font-size: 10px; color: var(--amber); margin: 3px 0 0 24px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fill-banner.note { color: var(--warn); }
+  .tray-actions { flex: none; display: flex; gap: 10px; font-weight: 400; font-size: 11px; white-space: nowrap; }
+  .ab-diff { display: flex; flex-direction: column; gap: 3px; font-size: 10.5px; }
+  .ab-lead { font-size: 9px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+  .ab-row { display: grid; grid-template-columns: 56px 1fr auto; align-items: center; gap: 7px; }
+  .ab-axis { color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ab-bar { height: 5px; border-radius: 3px; background: var(--s-09); overflow: hidden; }
+  .ab-bar i { display: block; height: 100%; border-radius: 3px; background: var(--accent); }
+  .ab-bar i.neg { background: var(--limit); margin-left: auto; }
+  .ab-val { font-variant-numeric: tabular-nums; color: var(--fg); white-space: nowrap; }
+  .ab-val em { color: var(--muted); font-style: normal; font-size: 9.5px; }
 
   /* Profiles rail: head · constraints block · rows · consequence strip. Only the
      rows flex — everything else is intrinsic, so the plot absorbs the slack. */
@@ -2130,11 +2874,32 @@
     background: var(--panel-solid); border: 1px solid var(--b-20); border-radius: 8px;
     padding: 8px 10px; font-size: 11px; min-width: 150px;
     backdrop-filter: blur(3px);   /* --panel-solid is 97/98%, not 100 */
+    transform: translate(14px, 14px);
+    font-variant-numeric: tabular-nums;
   }
+  .tooltip.flip-x { transform: translate(calc(-100% - 14px), 14px); }
+  .tooltip.flip-y { transform: translate(14px, calc(-100% - 14px)); }
+  .tooltip.flip-x.flip-y { transform: translate(calc(-100% - 14px), calc(-100% - 14px)); }
   .tt-title { color: var(--accent); font-weight: 600; margin-bottom: 4px; }
   .tt-row { display: flex; justify-content: space-between; gap: 14px; color: var(--fg); }
   .tt-row span:first-child { color: var(--muted); }
+  /* amber, not accent: it is the same "you have limited something" language the
+     flexibility bands speak, and it must not read as a view toggle */
+  .budget-chip {
+    flex: none; font-size: 11.5px; line-height: 1; padding: 6px 10px; border-radius: 999px;
+    background: var(--amber-soft); border: 1px solid var(--amber-line);
+    color: var(--amber); cursor: pointer; white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .budget-chip:hover { background: color-mix(in srgb, var(--amber) 22%, transparent); }
   .tt-row em { color: var(--muted); font-style: normal; font-size: 10px; }
+  /* cost is a readout, not a tenth choice — ruled off from the nine above it */
+  .tt-row.cost {
+    margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--rule);
+    color: var(--amber);
+  }
+  .tt-row.cost span:first-child { color: var(--amber); }
+  .tt-row.cost em { color: var(--muted); }
 
   .ramp { height: 12px; border-radius: 3px; }
 </style>

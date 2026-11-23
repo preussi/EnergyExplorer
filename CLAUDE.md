@@ -1,8 +1,8 @@
 # Energy Explorer — CLAUDE.md
 
 Interactive exploration of **near-optimal energy-system designs** (MGA /
-"Modelling to Generate Alternatives" space). ETH semester project with the Energy
-Science Center. The point is to give decision-makers *agency*: instead of one
+"Modelling to Generate Alternatives" space). ETH semester project with Energy and
+Process Systems Engineering (EPSE). The point is to give decision-makers *agency*: instead of one
 "optimal" answer, let experts **see / filter / steer** the space of designs within
 a few % of cost-optimal.
 
@@ -127,9 +127,13 @@ be copy-pasted and drifted. **Grep for a stale `var(--…)` after changing these
   through `scatter.get("camera")` (a dom-2d-camera, which does support them). Points
   are normalized to clip space `[-1,1]·(1-PAD)`, so the bounds are projection-
   independent. Re-apply after `reset()` — it re-runs `initCamera`.
-- **Generate is contextual**, not a standing panel: `ConsequenceStrip` offers
-  "resample this region" only when in-region samples < `VOL_TRUST_K` (200), which
-  is the one case the base cloud genuinely can't show.
+- **Generate is contextual**, not a standing panel, and it lives in **Settings ›
+  Budget**: the offer appears only when in-region samples < `VOL_TRUST_K` (200),
+  the one case the base cloud genuinely can't show. The button used to sit in the
+  headline strip, where it fell under the rule closing that block and was all but
+  invisible; the strip keeps the *fact* ("only N of M designs land here") and
+  Settings holds the *action*. `underSampled` is derived in `App` (not in the
+  strip) because the two now live in different components.
 - **`inRegion` must count the base cloud (`samples`), never `dispValues`.**
   In candidate mode `dispValues` *is* the constrained region (hit-and-run run inside
   it), so every row passes and the count is meaningless. It is a statement about the
@@ -157,6 +161,13 @@ be copy-pasted and drifted. **Grep for a stale `var(--…)` after changing these
   (order-independent, so reordering rows is free). Verified for `|S| = 2` against a
   uniform sample of the exact shadow polygon: KS 0.009 (the full-space cloud scores
   0.218 against the same reference).
+  - **A violin is drawn only over its own support.** `drawViolins` used to run all
+    44 bins across the whole axis, so every empty bin contributed a zero-thickness
+    vertex and the polygon degenerated into a hairline running to both ends of the
+    row — a brushed subset looked like it "bled" past its own limits and past the
+    exact amber band. It now finds the first/last occupied bin, closes at the
+    empirical min/max with zero thickness, and clamps every vertex into that span
+    (bin *centres* otherwise overshoot the extreme value by up to half a bin).
   - `ParallelCoords` takes `marginalValues` and uses it for the ghost violin **and**
     the brushed conditional one, so both come from the same distribution. `selected`
     still indexes the base cloud and still drives the polylines and the count —
@@ -195,16 +206,16 @@ be copy-pasted and drifted. **Grep for a stale `var(--…)` after changing these
   legend and a per-pair caption, so it was a paragraph restating the panel below
   it. The hint ellipsises rather than wrapping; the bar is a fixed height and
   wrapping text resized it.
-- **The Map's controls are ONE right-hand column**: the `▤ layers` button at the
-  graph's top-right, and the **Pinned designs** tray directly under it, both on
-  `right: var(--edge)` so their right edges line up. The tray used to sit in the
-  top-LEFT corner, so the map had a floating box in each corner and no relationship
-  between them. `.layers-pop` opens into the tray's slot and covers it while open —
-  fine for a transient menu.
-- **`.settings-pop` anchors top-RIGHT**, under its button, sharing that corner with
-  `.layers-pop`. That is safe only because `showSettings`/`showLayers` are mutually
-  exclusive — keep them that way. It covers the `▤ layers` button while open, which
-  is fine for a transient panel.
+- **The Map's two floating controls take one corner each**: `▤ layers` at the
+  graph's top-**left** (`left: var(--graph-left)`, just inside the Profiles rail)
+  with `.layers-pop` opening under it, and the **Pinned designs** tray at the
+  top-right. They were both on the right for a while, stacked in one column, which
+  also put them under `.settings-pop` — three things opening into one corner. The
+  open popover covers the PC2 label; that is fine for a transient menu.
+- **`.settings-pop` anchors top-RIGHT**, under its button. It no longer shares a
+  corner with `.layers-pop` (which moved left), but `showSettings`/`showLayers` are
+  still mutually exclusive and should stay that way — two popovers open at once
+  over a scatter is noise, not power.
 - **Settings is ordered by frequency and SCOPED to the view**: Color by → Visible
   axes → (Facet shapes *in Coupling* | Map clusters *on the Map*) → Appearance
   (theme + reduce motion) → Dataset. Two of the six sections used to be inert in
@@ -222,13 +233,298 @@ be copy-pasted and drifted. **Grep for a stale `var(--…)` after changing these
   `redraw()`, not just reposition overlays. The Coupling matrix deliberately does
   **not** bleed: half a cell behind a panel is unreadable in a way a point cloud
   is not. `App.mapInset` mirrors the `.stage` custom properties — keep them in step.
-- **Map-only controls** (projection, StarWheel, overlays, drag mode, reset) live in
-  a floating `▤ layers` popover at the graph's **top-right**. It shares its corner
-  with nothing, but `.settings-pop` (top-left) and the compare `.tray` (also
-  top-left, Map only) do overlap — settings is transient, so that is deliberate.
-  `showLayers` and `showSettings` are still mutually exclusive.
+- **What the `▤ layers` popover holds**: projection, StarWheel, overlays, drag
+  mode, reset. For *where* it sits, the two-corners bullet above is authoritative
+  and this one used to contradict it — the CSS is the tiebreak:
+  `.map-tool`/`.layers-pop` are `left: var(--graph-left)` (top-LEFT), `.tray` and
+  `.settings-pop` are `right: var(--edge)` (top-RIGHT). `showLayers` and
+  `showSettings` are mutually exclusive.
 - **Settings** holds what is global: visible axes, Color by, cluster k, reduce
   motion, dataset readout.
+
+## Linked views, sharing, export (2026-10-03)
+
+- **Never hand app state to `scatter.select()`.** regl-scatterplot keeps the array
+  it is given and empties it in place. `selected` went through it, so a brush made
+  in Coupling drained to "0 selected" the moment the Map mounted while the brush
+  rect stayed on its row. `ScatterGL.applySelection()` always passes a copy, and
+  re-applies after every draw (a draw resets the library's own selection).
+- **`ScatterGL.redraw()` is serialized** (`drawing` / `drawQueued`). Several
+  effects request a draw in one flush and the library drops any issued mid-draw
+  ("Ignoring draw call…") — the dropped one could be the newest.
+- **Selected points are the same size, with no outline ring** (`pointSizeSelected:
+  0`, `pointOutlineWidth: 0`). A selection is usually thousands of designs; the
+  library default fuses them into a solid blob.
+- **The big payloads are `$state.raw`** (`samples`, `proj`, `selected`,
+  `candidates`, …). They are only ever replaced; a deep proxy put every read in the
+  violin/filter loops through a trap. Don't mutate them in place.
+- **Map gestures vs brushes** (`App.onMapSelect`): a lasso *replaces* the brushes
+  via `pcoords.clearBrushes()` (it used to clear the constraints and leave the
+  rects); an empty click only clears a Map-made selection, never a brushed one.
+- **Consequences skip the axes you constrained yourself.** "PV capped ≤ 5,483"
+  under a brush on PV is the question read back, and it took the top slots. The
+  limits strip shows the two largest on one line + "+N more" (full list on hover) —
+  the slot is a fixed 38 px and six stacked lines were silently clipped.
+- **Candidates are dropped when the budget changes** (`candBudget`), keeping the
+  brushes and re-deriving their rows with `pcoords.reapply()`. `/api/generate`
+  ships `cost`/`cost_premium`, so candidates keep a hover cost.
+- **The URL hash is the QUESTION** (`encodeShare`/`applyShare`): view, cuts,
+  budget, hidden axes, colour, metric, open facet — inputs only, validated against
+  the dataset's axes on restore. `?ds=` names the cloud. The first-visit tour is
+  skipped when a hash is present (it resets the view). The **share** button in the
+  topbar copies the link.
+- **CSV export**: `csv` beside the selection count (the highlighted designs, with
+  cost) and in the pinned tray. Pins carry no cost column — the optimum and LP
+  extremes are not rows of the cloud.
+- **Keyboard**: `1`/`2` switch views; `Esc` peels one layer (settings → layers →
+  full facet → facet → selection). Inert while typing or during the tour.
+- **Hover links**: a matrix cell lights up its two Profiles rows (`hotAxes`); a
+  Map point is traced through the rail (`pcOverlay`); the docked pair's two cells
+  stay outlined (`activePair`).
+- **FacetView** carries units and the rail's number format (no exponents), a
+  dashed bounding box (what the pair could reach if independent), the user's own
+  cut on either drawn axis as a shaded strip, pinned designs as lettered markers,
+  and a hover readout that says whether the point is possible / ruled out.
+- **Pinned cards**: `similar` lives in the card head; the A→B block lists the
+  levers that differ most (`abDiff`, as a share of each lever's exact range).
+- `/api/datasets` flags the `default` polytope; the landing page preselects it
+  (the demo sorts first on purpose, so "first in the list" was the demo).
+
+## The Map draws exact geometry, not just dots (2026-10-03)
+
+A uniform sample of a convex body has no clusters and no edge, so its projection
+is a blob — and where the dots stop says nothing about where the body stops
+(hit-and-run thins out before the boundary). What IS exact is the body's shadow
+under the same linear map, and **every Map projection is a linear map of the
+normalized axes** (PCA loadings, star anchors). So the Map gets what the facets
+have:
+
+- **`POST /api/outline {w1, w2, constraints, budget, levels}`**
+  (`generate.outline`) — support-function LPs for the shadow of the body under
+  `x → (w1·x, w2·x)`; `shadow()` is the special case of unit vectors. ~64 LPs,
+  0.2 s with four contours. **Not cached**: the frame is a request parameter (star
+  anchors move under the user's hand). Verified on v13: 0 of 20,000 samples fall
+  outside the boundary, and every affordable sample is inside its contour.
+- **Three polygons** (`ScatterGL.outlines`): `coast` (the whole body, `--tick`),
+  `ring` (reachable within a cost ceiling, dashed amber, at `RING_LEVELS` =
+  10/25/50/75% of the ε band) and `region` (the body under the current
+  constraints + budget, accent). Same colour language as the facet view.
+- **A contour is exact in one direction only**: outside it, NO design can be built
+  for that money; inside, *some* design can — not necessarily the dot drawn there.
+  The tooltips say this; don't reword them into "these designs cost ≤ X".
+- **Clicking a contour's label sets the budget to it** (again to clear). The
+  active one is drawn solid.
+- **PCA's offset comes from the optimum**: `/api/projection` ships the loadings
+  but not the sample mean, so `App.mapFrame` recovers the centring from where the
+  optimum lands (`off = proj.optimum − C·z_norm`).
+- **`frame` (the coast) joins `ScatterGL`'s normalizers**, otherwise the view is
+  framed on the points and clips the very edge it is there to show. `mapGeom` is
+  fetched as soon as the projection loads — not when the Map opens — so the cloud
+  does not rescale after the first paint.
+- **The outlines are cleared the moment the frame changes** and refetched after a
+  debounce, which is also what hides them while a star tour is moving. A stale
+  outline over re-projected points is simply wrong.
+- **`fill it with fresh designs`** appears on the Map when the region is
+  under-sampled: with the region drawn exactly, a thin cloud inside it is visibly
+  a gap in the *sample*. Same action as Settings › Budget (kept for Coupling).
+- The old stroke-only KDE overlay ("option topography" / "sample density") was
+  replaced by the density display — see the next section.
+- **Star mode had one anchor too few** (`circleAnchors` used `axes.length − 1`,
+  left over from when cost was a tenth axis), so it silently projected without the
+  last technology. The outline endpoint's length check is what surfaced it.
+
+## The Map shows DENSITY by default, and a click makes a design (2026-10-05)
+
+- **Dimming over-budget dots was wrong, not just ugly.** A projection stacks
+  expensive designs on top of cheap ones, so "inside the budget outline" never
+  meant "this dot is within budget": measured on v13 at +2.5%, **15,570 of the
+  15,619 base-cloud dots inside the budget outline are over the limit**. The
+  outline was right (some design at each spot is affordable); the dots under it
+  were the wrong population. Two rules follow:
+  - in **points** mode, rows a budget rules out are *removed*
+    (`ScatterGL.visible` → `scatter.filter`), never dimmed;
+  - in **density** mode nothing from the base cloud is drawn once a question is
+    set — see next bullet.
+- **The density is estimated from the body being asked about, by CHORDS**
+  (`POST /api/density`, `generate.density_grid`; superseded the short-lived
+  `/api/region_sample`). Binning sampled points spends one deposit per design and
+  discards what the sampler knew: every hit-and-run step draws a whole chord, and
+  the next design is uniform along it. Depositing the chord (16 jittered strata)
+  uses every step — no thinning. The walk's directions are also shaped by the
+  cloud's covariance (`_round_L`, cached), and that is where most of the gain is:
+  a chord estimate's residual error is the walk's *mixing*, not bin noise.
+  Measured on v13's PCA frame, L1 error of the smoothed density against a
+  600k-step reference (own noise floor ~0.04):
+
+  | estimate | cost | error |
+  |---|---|---|
+  | 4,000 thinned points (what the Map drew at first) | 0.40 s | 0.308 |
+  | 20,000 thinned points (the base cloud) | 2.0 s | 0.122 |
+  | chords, isotropic, 40k steps | 0.56 s | 0.144 |
+  | **chords, rounded, 40k steps** — a question | 0.56 s | **0.084** |
+  | **chords, rounded, 100k steps** — the pristine body | 1.4 s | **0.057** |
+
+  The server picks the walk length: 100k when there is no constraint/budget (asked
+  once; a facet's is cached per pair in `ds.cache["pair_density"]`, the Map's per
+  frame in `App.baseDensity`), 40k for a question. Don't "optimise" by binning the
+  drawn points instead — that is the 0.308 row.
+- **One renderer, two views** (`lib/density.ts`): `densityBands()` smooths the
+  64×64 grid and contours it (`d3-contour`'s `contours`) into nine filled bands at
+  9% accent each; `gridTransform()` places them with one affine map. `ScatterGL`
+  and `FacetView` both use it, clipped to the exact outline (region if present,
+  else the body).
+- **The smoothing is boundary-corrected**: a plain blur averages the hard zeros
+  outside the body in, so the estimate sags along the edge — exactly where the
+  shape is read. `smooth()` blurs the support mask the same way and divides by it.
+  Six passes (σ ≈ 1.2 cells); with two, a near-flat density contoured into
+  blotches.
+- **While a question's density is in flight nothing is drawn** (`mapDensity` is
+  null) — the pristine one must not stand in for it.
+- **The facet is a density too.** Dots are drawn there only when they carry what
+  a density cannot: a colour encoding, or a selection made on the Map (lasso /
+  "similar" — a set of designs, not a region). The constrained polygon lost its
+  own fill so it does not double up with the density under it.
+- **In density mode the dots are still in the scene, just not painted**
+  (`.wrap.density canvas.pts { opacity: 0 }`): the camera and its scales live on
+  that canvas, so removing the points would take pan/zoom with them. Their hover
+  and click-to-pin events are suppressed, and the lasso is not offered (it
+  selects dots).
+- **A click asks for a design at that position** (`ScatterGL.onprobe` →
+  `App.designAt` → `POST /api/design_at`). All designs projecting to one point
+  form an (n−2)-D slice, so there is a rule: the **cheapest** one there (one LP in
+  the lifted space, with `W·x = p` as equalities), or — with no cost data — the
+  mean of the slice's per-axis extreme designs. It honours the current
+  constraints and budget, so a click outside the region says so instead of
+  returning something else. Verified: lands on the clicked point to 1e-16, and
+  its cost is below a contour's level just inside it and above just outside.
+- The result is **pinned like any design** (`spot N`, with a `note` such as
+  "cheapest design here · +1.63%"), so it reaches the rail, the facets and the
+  CSV. A click is told from a pan by pointer travel (≤ 4 px).
+- **The Profiles rail still filters the base cloud** under a budget (its "only N
+  of M designs land here" line and Settings › resample are that path). The Map
+  and the rail therefore draw from different samples while a tight question is
+  set — a known inconsistency, not yet unified.
+- Fixed in passing: switching projection cleared `selected` but left the brushes.
+
+## One Map panel, one optimum flag (2026-10-05)
+
+- **`.tray` is the Map's single side panel**: two tabs, `Pinned · n` and
+  `Layers` (`trayTab`). It replaced a floating `▤ layers` button + popover in the
+  top-left and a pinned tray in the top-right that was still offset 40 px for a
+  button that had moved. Top-aligned with the Profiles rail, 264 px like Settings
+  (which opens over it). **This supersedes the "two corners" bullets under *Where
+  the controls live*** — `.map-tool`, `.layers-pop` and `showLayers` are gone.
+- `App.mapInset.right` is now `TRAY_W + 2·EDGE`: the panel is always there, so
+  the cloud centres on the window between the rail and it. `TRAY_W` mirrors the
+  CSS width — keep them in step, like `RAIL_W`.
+- Pinning switches the panel to `Pinned`; the head shows a how-to while the board
+  is empty and "n of 6 pinned" once it is not.
+- **`showOptimum` is ONE flag** for the rail's ticks, the facet's dot and the
+  Map's ◯ (default on). There were two — `showOptTicks` for the rail and
+  `showOptimum` for the Map — and the facet obeyed neither, so the "optimum"
+  checkbox beside it did nothing to it. Don't split it again.
+
+## Three-way structure: what a third lever does to a pair (2026-10-03)
+
+The matrix reads the body two axes at a time, and a pairwise view is blind to a
+constraint that binds three at once — in the unit cube, `x + y + z ≤ 2` leaves
+every pairwise shadow a full square. What shows it is **conditioning**: hold `z`
+in its upper (or lower) half and take the x–y facet again.
+
+- **`joint`, not `total`, is the three-way number** (`generate._joint_effect`).
+  `total = 1 − area(cond)/area(base)` also counts plain pairwise coupling (z
+  narrows x's range on its own — the x–z facet already says so), and that clips
+  the facet with a *rectangle*: the conditioned facet's bounding box, i.e. the two
+  exact ranges. `joint = 1 − area(cond)/area(base ∩ bbox(cond))` is what is left:
+  combinations each axis still allows separately but not together. It is 0 for a
+  body whose constraints touch two axes at a time (unit-tested on both cases), and
+  stable in the polygon resolution: 0.457 / 0.448 / 0.448 at 24 / 72 / 180 dirs.
+- **Measured**: v13 has 53 of 84 triples above 10%, top `DAC × ccs_lump |
+  electrolysis high` = **46%**; the demo has 21 of 56, top `retrofit × housing |
+  heat_mw high` = 41%. These are shared-budget effects — three levers competing
+  for the same money — which is why no pair shows them.
+- **A 3-D volume ratio was tried first and rejected**: `vol(π_xyz P) / vol(∩ of the
+  three pairwise cylinders)` from 120 support directions had inner/outer bounds
+  that *crossed* (−0.08…0.30), i.e. the noise was the size of the effect.
+- **Endpoints**: `POST /api/third_levers {x,y}` (per pair, cached, ~0.5 s),
+  `POST /api/conditional {x,y,z,constraints,budget}` (nested contours, 0.1–0.3 s),
+  `GET /api/triples` (the cubic sweep: 13 s on v13, 4 s on the demo;
+  time-bounded at 20 s, most-coupled pairs first, cached only when complete).
+  **`/api/triples` is deliberately NOT in `_warm`** — the tool opens without it
+  and the list fills in.
+- **Where it shows**: a fixed-height `three-way` row under the matrix legend
+  (top 5 above 5%; each opens its facet with the third lever selected), and in the
+  facet a row of `a third lever` chips ranked by `joint`. Selecting one contours
+  it over the facet in **blue (`--limit`)** — amber is cost, teal is "your cut".
+- **The contours are level sets**: z's highest feasible value is a concave
+  function over the facet, and `floor` (z ≥ t) are its level sets — nested,
+  shrinking as t rises. `ceiling` (z ≤ t) are the level sets of its lowest value.
+  If z did not care about the pair, every contour would sit on the facet outline.
+  `⇅` flips between the two; the default is whichever side has the larger `joint`.
+- **In the FACET the third lever is a decision aid, not a discovery metric**
+  (2026-10-05, after "I don't understand how the lines should make a decision"):
+  - **Chips are ranked by `swing`, not `joint`** (`generate.third_levers`): the
+    share of a lever's own range that standing in this facet takes away, averaged
+    over an 8×8 lattice of points inside it (two LPs each; ~1 s per pair, cached).
+    `joint` asks whether an effect goes beyond what the pairwise facets imply —
+    right for the three-way LIST (`_joint_levers` → `triples`), wrong for someone
+    choosing a point, who wants to know what it costs elsewhere whatever the
+    cause. The WORST corner was tried as the ranking and rejected: it reads
+    72–99% for every lever of every pair on v13 (an extreme corner of any facet
+    spends the whole cost allowance); the average spreads to 4–58%. The worst
+    case is still in the chip's tooltip (`ceil_min` / `floor_max`).
+  - **It is drawn as a shaded SURFACE with the value written on each line**
+    (`isoFills`, `isoLabels`): darker = more of the lever, in a `--limit` ramp
+    mixed into `--page`, with a ramp swatch in the legend. Unlabelled lines could
+    not be read at all. The fills are SOLID in painter's order — alpha stacking
+    cannot lighten, and the "least forced" side needs inner polygons lighter than
+    outer ones. The density is hidden while a lever is shaded: one encoding at a
+    time.
+  - **Two readings, flipped with `⇅`**: "most z possible" (`floor` polygons,
+    z ≥ t) and "least z forced" (`ceiling`, z ≤ t). The default is whichever
+    side `third_levers` found larger.
+  - **The tooltip names the bound that matters** (`boundText`): `up to 690`,
+    `at least 120`, `anything`, or `a – b` only when both ends bind. Most levers'
+    floor is their range minimum everywhere, so "0 – 690" hid the one number that
+    carries information behind one that never changes.
+  - **Clicking a line's label requires it** (`oncut` → a brush on that lever's
+    row, e.g. `ccs_lump ≥ 300`). That is what makes the surface a decision
+    surface: the contour you click becomes the teal outline you then live in.
+  - Labels sit on the longest ON-SCREEN stretch of each contour that is not on
+    the facet's own outline (Liang–Barsky clip to the view), so they survive a
+    zoom.
+- **The facet zooms and pans** like the Map: scroll zooms about the cursor (up to
+  60×), drag pans, double-click or `reset zoom` restores. `zoom` is the visible
+  window in data units and everything is drawn through `sx`/`sy`, inside a square
+  clip. Zoomed, the ticks show the window's ends at the square's corners instead
+  of the facet's min/max at its edges. The wheel listener is registered by hand
+  with `{ passive: false }`. **The rectangle cut moved to shift-drag** — a plain
+  drag cannot mean both "pan" and "cut"; a plain click still clears the pair's
+  cuts.
+- **The contours sit on ROUND values of z, about ten of them**
+  (`generate._nice_ticks`: steps of 1/2/2.5/5 × 10^k strictly inside the range).
+  They were a hard-coded three at 25/50/75% — nothing dictated that; it was too
+  coarse to read a gradient from and landed on values like 1,344.03. Each contour
+  is one 48-LP shadow (~40 ms), so the count is a legibility choice, not a cost
+  one. The legend is a range and a step ("250 → 2,500 GW · a line every 250"),
+  not a list, and the contours are lines only — a per-contour fill stacked into a
+  blue wash over the density.
+- **The hover readout gives the third lever's EXACT interval at that point**
+  (`POST /api/range_at`, two LPs with `x = px, y = py` as equalities), as one more
+  row in the tooltip: `electro 0 – 1,096 GW`. It used to be a sentence derived
+  from the contours ("can be ≥ 672, not ≥ 1,344"), which only bracketed the
+  answer. Keyed by cursor position and shown as "…" while in flight, so an
+  interval for an older position is never displayed as this point's. Both the
+  contours and the interval honour ALL current constraints, a cut on z included.
+- **Both rows are fixed-height and wrap with `overflow: hidden`**, so a chip that
+  does not fit drops out whole instead of being sliced mid-word — and neither row
+  can resize the matrix or the plot when it fills in.
+- **Dragging a rectangle on the facet cuts both axes at once** (`onFacetBox` →
+  `pcoords.setBrushes`, merged with the other rows' brushes); a plain click clears
+  those two cuts. It is the same constraint as two row brushes — the rail shows
+  them — so "brushing a row is the only way to constrain" still holds in spirit:
+  there is one constraint vocabulary, now with a 2-D gesture for it.
+- The hash carries `third=`; hovering a three-way chip lights up all three rows.
 
 ## Data — 9 axes = 9 technologies (cost is NOT a design axis)
 
@@ -299,12 +595,17 @@ key travels inside the npz, and the friendly name carries "(demo)".
 
 ## API (backend/app/main.py)
 
-`/api/health`, `/api/meta`, `/api/projection`, `/api/color`, `/api/samples`,
-`/api/extremes`, `/api/dependence`, `/api/shadow_pairs`, `POST /api/shadow`,
-`POST /api/flexibility`, `POST /api/marginals`, `POST /api/generate`, `/api/clusters`,
+`/api/health`, `/api/meta`, `/api/projection`, `/api/color` (accepts
+`net_present_cost`), `/api/samples` (ships `cost`/`cost_premium`),
+`/api/extremes`, `/api/dependence`, `/api/shadow_pairs`, `POST /api/shadow`, `POST /api/outline`, `POST /api/density`,
+`POST /api/design_at`, `POST /api/third_levers`,
+`POST /api/conditional`, `POST /api/range_at`, `/api/triples`,
+`POST /api/flexibility` (also returns the constraints' `price`), `POST /api/marginals`,
+`POST /api/generate` (ships `cost`/`cost_premium` per candidate), `/api/clusters`,
 `/api/datasets` (list preloaded polytopes), `POST /api/build/preloaded`
 (`{dataset_id, n_samples}`), `POST /api/build/upload` (multipart polytope-only
-`.npz` + `n_samples` form field).
+`.npz` + `n_samples` form field). Every body that solves over the polytope takes an
+optional `budget` — a cost ceiling on the 0..1 epsilon band; see *Cost* below.
 
 **Dataset building.** The landing page builds a dataset before the tool loads.
 Both build endpoints: validate (`validate_polytope`, 422 on mismatch) →
@@ -422,30 +723,77 @@ PVC anymore (PCA is live).
 - **Self-generated samples = a single hit-and-run chain**, so `meta.diagnostics`
   rhat/ess are empty — don't surface convergence stats as if from the old
   multi-chain file.
-- **`net_present_cost` in the frontend is dead code**, not a working field. The
-  `SHORT` label maps and the `.tt-row.cost` tooltip style are leftovers from the
-  10-column era; `/api/color` and `/api/samples` both **400** on it. See below for
-  what reviving it would take.
+- **`net_present_cost` is a readout, not an axis.** It is not in `ds.axes` and
+  never gets a Profiles row, but `/api/color` accepts it and `/api/samples` ships
+  `cost`/`cost_premium` beside the rows. See *Cost* below.
 
-## Cost is recoverable, but is not currently loaded (not yet implemented)
+## Cost: a derived readout and a ceiling, never a tenth axis (2026-08-30)
 
-`data.py:_eliminate` FM-projects cost out and drops the 10-D system (`A10`/`b10`
-are locals) — only the scalars `c_star` and `epsilon` survive. But the npz still
-carries the structure: cost is an **epigraph variable**, so 2 rows bound it to
-`[0,1]` (`0 = c*`, `1 = (1+ε)c*`) and **66 rows** read `a_r·x − k_r·cost ≤ b_r`,
-giving a convex piecewise-linear envelope
+`data.py:_eliminate` still FM-projects cost out — the 9-D body is unchanged — but
+the **epigraph rows are kept** (`_cost_A`, `_cost_k`, `_cost_b`), because cost was
+never a coordinate. In the file it is an epigraph variable: 1 row caps it (`t ≤ 1`)
+and **66** read `a_r·x − k_r·t ≤ b_r`, i.e. `t ≥ (a_r·x − b_r)/k_r`. Their upper
+envelope is the *cheapest realization* of a mix:
 
 ```
-cost_norm(x) = max_r (a_r·x − b_r) / k_r     cost_phys(x) = c_star·(1 + ε·cost_norm(x))
+cost_norm(x) = max_r (a_r·x − b_r)/k_r      cost_phys = c_star·(1 + ε·cost_norm)
 ```
 
-Verified against the file's own vertices `X` (which keep their cost column):
-interior vertices reproduce the stored cost to ~1e-10; the 135 vertices on the cost
-cap sit above the envelope, exactly as an epigraph implies. Two caveats if this is
-ever built: cost is a **derived readout** (the cheapest realization of a mix), not a
-free design axis, and it would show structurally high dependence with all 9 techs;
-and while `cost ≤ t` is exactly those 66 halfspaces (so a budget slider tightening
-ε is legitimate), `cost ≥ t` is **not** convex-representable and must be blocked.
+FM eliminated `t` by asserting **∃t**, which is exactly `envelope ≤ 1` — so the
+projection kept the affordability test and threw away the value. Keeping the
+pieces gives the value back for one matmul. Measured on v13: 66 interior stored
+vertices reproduce their recorded cost to **4.3e-09**; the 135 on the ceiling sit
+0.035–0.42 *above* the envelope, exactly as an epigraph implies (they are recorded
+at the cap, not at their own cheapest realization).
+
+- **`Dataset.cost_norm/cost_phys/sample_cost`** — vectorized, no LP. Every design's
+  cost is computed once at build (`_cost`), which is what makes colour-by-cost, the
+  hover readout and the budget filter free on the frontend. `has_cost` is false for
+  a polytope with no epigraph rows (or no `c_star`) and every cost surface hides.
+- **The ceiling is a CONSTRAINT, not a filter.** `budget` is a premium on the same
+  0..1 band (1/null = off) and becomes one halfspace per envelope piece
+  (`Dataset.budget_rows`), appended in **`generate._constrained_system`** — the one
+  choke point, so flexibility, shadow, generate and marginals all inherit it.
+  Verified: at +0.5% the exact nuclear ceiling drops 110 → 96 GW, and the
+  `wind_onshore × photovoltaics` facet's area falls 3.3e7 → 4.0e6 (boxiness
+  0.78 → 0.67 — a tighter budget makes technologies *more* coupled).
+- **There is no cost FLOOR and there must never be one.** `cost ≤ t` is convex
+  (a sublevel set of a convex function); `cost ≥ t` is its complement and is not a
+  polytope. The UI offers a ceiling that slides down, never a two-handled band.
+- **`POST /api/flexibility` also returns `price`** — `generate.price()`, the
+  cheapest design satisfying the current constraints, solved in the LIFTED space
+  (reintroduce `t`, keep the pieces, minimize `t`). It rides on the call the rail
+  was already making, so the ranges and their price are always from the same body.
+  The *most expensive* design in a region is a convex maximization — don't add it.
+- **Frontend.** `budget` lives in `App`, `budgetArg` is null when off (so caches
+  never see a no-op key), and it is reset on dataset change (ε and c* both move).
+  The affordable rows go through the **existing selection channel** (`viewSelected`
+  = affordable ∩ user selection): a ceiling reads exactly like a lasso over what
+  you can afford, so the Map dims and the violins re-shape with no new plumbing.
+  `inRegion` counts affordable rows too — a tight ceiling is precisely when the
+  cloud stops being able to describe the region and resampling should be offered.
+- **Where it surfaces**: Settings → *Budget* (first section — it reframes
+  everything under it), an amber `budget +N%` chip in the topbar whenever it is
+  tightened (the standing reminder, and the way back), the price on the **lead
+  line** of the limits strip (`costs +0.35% (4,428 M€) · forces`) rather than a
+  line of its own — `.lim-slot` is fixed-height, so a second line clips, and
+  growing it re-pitches every violin. Plus `net_present_cost` in *Color by* and a
+  ruled-off cost row in the hover tooltip. **`net_present_cost` is no longer dead
+  code** — `/api/color` serves it and `/api/samples` ships `cost`/`cost_premium`
+  alongside the rows.
+- The v13 cloud's **median premium is +7.81%** — designs on screen differ by
+  ~€110 bn, so "they all cost the same" is the single most valuable misreading to
+  correct. **Quote the median, never the span.** Min and max are extreme order
+  statistics and walk toward the band ends as you sample more: measured at seed 42,
+  the minimum is **+1.31% at 2k, +0.43% at 20k, +0.046% at 50k** while the median
+  holds to three decimals. An earlier version of this line quoted "+1.13% to
+  +9.99%" as a property of the dataset; it was a property of one cloud.
+- **A budget empties the CLOUD long before it empties the BODY**, because the
+  optimum is a single point no sample lands on. At the default 20k the resample
+  offer appears at a ceiling of **+3.37%**, where the affordable count crosses
+  `VOL_TRUST_K` (200) — not at ~+1.2%, which leaves **three rows** (+2.0% leaves
+  20, +1.0% leaves one). That is the under-sampled path, not a bug. Lead with the
+  premium, not the absolute: the upstream cost data is provisional.
 
 ## Theming (light/dark)
 
@@ -573,6 +921,29 @@ corner; `classify_facet` labels it. Both ride along on `/api/shadow` and
 | LR / UL | `dependency` | **directional** — `needs` at scale requires `needed` |
 | LL+UR | `band` | substitute one-for-one; total pinned |
 | UL+LR | `locked` | must move together |
+
+**A fourth metric reads the coupling off the FACETS, not the cloud**
+(`generate.geometric_coupling`, `/api/dependence.geom`, the `geom` button):
+`1 − boxiness` per pair — the share of the rectangle of individually-possible
+combinations that is *not* jointly possible. The shadow's bounding box IS the pair
+of exact per-axis LP ranges (verified against `flexibility`), so it is scale-free
+and comparable across pairs; it is deterministic, sample-free, and free to compute
+(it reads the shadows the build already did). **It is not a better estimator of
+the same thing — it is a different question.** Geometry asks whether a combination
+is *possible* (counting excluded area); dCor asks how the designs *distribute*
+(weighting each combination by how many complete designs realize it). Measured on
+v13 they rank differently — Spearman **0.62** — and in both directions:
+`DAC × biomass` is nearly a full box (geom rank 25) yet second strongest by dCor,
+while `electrolysis × ccs_lump` is geom rank 3 and dCor rank 22. The matrix
+re-clusters per metric, so `geom` also re-orders the axes: nuclear drops out as
+geometrically independent of everything (.00–.04) and DAC/ccs_lump/battery/electro
+form one block (.31–.36). `geom` is **null unless every pair's facet is cached** — a missing pair used to be
+zero-filled, and a cell reading 0 is a claim ("geometrically independent"), not an
+absence of data. `geometric_coupling` reads `ds.cache["shadow"]` directly and never
+goes through `shadow_pairs` on its own above 16 axes (a truncated sweep is not
+cached, so `/api/dependence` re-entered the 25 s budget on every request). The
+button is not offered when `geom` is null, and `App.effMetric` falls back to dCor
+**as the metric** — the matrix used to show dCor values under the geom label.
 
 **The threshold is a live control, not a constant.** `generate.py` classifies at
 the default for API consumers, but the frontend re-classifies from the raw gaps

@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from . import sessions
 from .data import (
+    COST_AXIS,
     DATA_DIR,
     MAX_AXES,
     SPACES,
@@ -26,7 +27,17 @@ from .generate import extremes as run_extremes
 from .generate import flexibility as run_flexibility
 from .generate import projected_marginals as run_marginals
 from .generate import generate as run_generate
+from .generate import price as run_price
+from .generate import geometric_coupling as run_geometric
 from .generate import shadow as run_shadow
+from .generate import outline as run_outline
+from .generate import density_grid as run_density_grid
+from .generate import pair_density as run_pair_density
+from .generate import design_at as run_design_at
+from .generate import conditional_facet as run_conditional
+from .generate import range_at as run_range_at
+from .generate import third_levers as run_third_levers
+from .generate import triples as run_triples
 from .generate import shadow_pairs as run_shadow_pairs
 from .projections import METHODS, project
 
@@ -97,6 +108,15 @@ def _meta_dict(ds, sid: str | None = None) -> dict:
             "norm": ds.optimum_norm.tolist(),
             "c_star": ds.c_star,
             "cost_unit": getattr(ds, "cost_unit", ""),
+        },
+        # Cost is a derived readout, not an axis: `available` says whether the
+        # polytope carried the epigraph rows we price from. `epsilon` is the full
+        # width of the band a budget can be set inside.
+        "cost": {
+            "available": bool(getattr(ds, "has_cost", False)),
+            "c_star": ds.c_star,
+            "epsilon": ds.epsilon,
+            "unit": getattr(ds, "cost_unit", ""),
         },
         "diagnostics": ds.diagnostics,
         # `id` is what the frontend persists (URL + localStorage) to come back to
@@ -257,7 +277,21 @@ def color(
     space: str = Query("phys"),
     ds: Dataset = Depends(current_dataset),
 ):
-    """Per-sample scalar used to color the scatter, aligned to sample row order."""
+    """Per-sample scalar used to color the scatter, aligned to sample row order.
+
+    `net_present_cost` is accepted even though it is not an axis: it is the
+    cheapest realization of each design, evaluated from the epigraph rows."""
+    if field == COST_AXIS:
+        if not getattr(ds, "has_cost", False):
+            raise HTTPException(status_code=400,
+                                detail="this polytope carries no cost information")
+        vals = ds.sample_cost(space if space in ("norm", "phys") else "phys")
+        return {
+            "field": field,
+            "values": vals.astype(float).tolist(),
+            "min": float(vals.min()), "max": float(vals.max()),
+            "categorical": False,
+        }
     if field not in ds.axes:
         raise HTTPException(status_code=400, detail=f"unknown field {field!r}")
     try:
@@ -297,11 +331,18 @@ def samples(
         raise HTTPException(status_code=400, detail=f"unknown field: {e}")
 
     index = _display_subset(data.shape[0], sample)
-    return {
+    out = {
         "fields": names,
         "values": data[np.ix_(index, cols)].astype(float).tolist(),
         "index": index.astype(int).tolist(),
     }
+    # Cost rides along rather than being a field: it is not an axis, but the
+    # frontend needs it per displayed row (hover readout, budget filter) and it
+    # costs one matmul that has already been done at build time.
+    if getattr(ds, "has_cost", False):
+        out["cost"] = ds.sample_cost("phys")[index].astype(float).tolist()
+        out["cost_premium"] = ds.sample_cost("norm")[index].astype(float).tolist()
+    return out
 
 
 @app.get("/api/extremes")
@@ -317,27 +358,39 @@ class Constraint(BaseModel):
     max: float | None = None
 
 
+# `budget` is a cost CEILING on the same 0..1 band the epigraph uses: 1.0 (or
+# null) is the dataset's own epsilon, 0.3 means "within +30% of the epsilon band"
+# — i.e. +3% of optimal when epsilon = 0.1. It is a constraint like a brush, so
+# it belongs on every request that solves over the body. A cost FLOOR is not
+# expressible (non-convex) and is deliberately absent.
+Budget = float | None
+
+
 class GenerateRequest(BaseModel):
     sampler: str = "chrrt"
     n: int = 2000
     seed: int = 42
     constraints: list[Constraint] = []
+    budget: Budget = None
 
 
 class ShadowRequest(BaseModel):
     x: str
     y: str
     constraints: list[Constraint] = []
+    budget: Budget = None
 
 
 class FlexibilityRequest(BaseModel):
     constraints: list[Constraint] = []
+    budget: Budget = None
 
 
 class MarginalsRequest(BaseModel):
     # the axes currently SHOWN — the projection is taken onto exactly these
     axes: list[str]
     n: int = 1500
+    budget: Budget = None
 
 
 @app.get("/api/dependence")
@@ -345,7 +398,16 @@ def dependence(sampler: str = Query("chrrt"), ds: Dataset = Depends(current_data
     """Pairwise dependence between the 10 axes: distance correlation, mutual
     information, and Pearson. Distance correlation/MI catch the nonlinear coupling
     that Pearson misses in the uniform near-optimal cloud."""
-    return run_dependence(ds, sampler)
+    out = dict(run_dependence(ds, sampler))
+    # A fourth matrix, computed from the exact facets rather than the cloud (see
+    # generate.geometric_coupling). It rides along here so the matrix's metric
+    # toggle can offer it without a second request — and because it is free: the
+    # shadows it reads were computed at build time.
+    try:
+        out["geom"] = run_geometric(ds)
+    except Exception:                       # never let a facet failure blank the matrix
+        out["geom"] = None
+    return out
 
 
 @app.get("/api/shadow_pairs")
@@ -358,15 +420,163 @@ def shadow_pairs(ds: Dataset = Depends(current_dataset)):
 def shadow(req: ShadowRequest, ds: Dataset = Depends(current_dataset)):
     """Exact 2-D shadow polygon of the (optionally constrained) polytope."""
     try:
-        return run_shadow(ds, req.x, req.y, [c.model_dump() for c in req.constraints])
+        return run_shadow(ds, req.x, req.y, [c.model_dump() for c in req.constraints],
+                          budget=req.budget)
+    except KeyError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+class ThirdLeversRequest(BaseModel):
+    x: str
+    y: str
+
+
+class ConditionalRequest(BaseModel):
+    x: str
+    y: str
+    z: str
+    constraints: list[Constraint] = []
+    budget: Budget = None
+
+
+@app.post("/api/third_levers")
+def third_levers(req: ThirdLeversRequest, ds: Dataset = Depends(current_dataset)):
+    """How every other axis reshapes one pair's facet when held high or low —
+    `joint` is the share of combinations it removes that neither axis's own range
+    accounts for. See the block comment in generate.py."""
+    try:
+        return {"x": req.x, "y": req.y, "levers": run_third_levers(ds, req.x, req.y)}
+    except KeyError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/conditional")
+def conditional(req: ConditionalRequest, ds: Dataset = Depends(current_dataset)):
+    """Nested contours of a third lever over a pair's facet (exact LP shadows)."""
+    try:
+        return run_conditional(ds, req.x, req.y, req.z,
+                               constraints=[c.model_dump() for c in req.constraints],
+                               budget=req.budget)
+    except KeyError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+class RangeAtRequest(BaseModel):
+    x: str
+    y: str
+    z: str
+    px: float
+    py: float
+    constraints: list[Constraint] = []
+    budget: Budget = None
+
+
+@app.post("/api/range_at")
+def range_at(req: RangeAtRequest, ds: Dataset = Depends(current_dataset)):
+    """Exact [min, max] of a third lever at one point of a facet (two LPs)."""
+    try:
+        return run_range_at(ds, req.x, req.y, req.z, req.px, req.py,
+                            [c.model_dump() for c in req.constraints], budget=req.budget)
+    except KeyError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/triples")
+def triples(ds: Dataset = Depends(current_dataset)):
+    """Triples with structure no pair shows, strongest first. Time-bounded and
+    lazy: it is the cubic term, so it is NOT part of the build warm-up — the tool
+    opens without it and the list fills in when this returns."""
+    return run_triples(ds)
+
+
+class DensityRequest(BaseModel):
+    # EITHER a frame over the normalized axes (the Map)...
+    w1: list[float] | None = None
+    w2: list[float] | None = None
+    # ...OR two axis names (a facet; physical units, pristine one cached)
+    x: str | None = None
+    y: str | None = None
+    constraints: list[Constraint] = []
+    budget: Budget = None
+
+
+@app.post("/api/density")
+def density(req: DensityRequest, ds: Dataset = Depends(current_dataset)):
+    """Density of designs under a 2-D projection, on a 64x64 grid, estimated from
+    hit-and-run CHORDS inside the body being asked about (constraints + budget).
+    See generate.density_grid for why this beats binning sampled points."""
+    cons = [c.model_dump() for c in req.constraints]
+    try:
+        if req.x and req.y:
+            return run_pair_density(ds, req.x, req.y, cons, budget=req.budget)
+        if req.w1 is None or req.w2 is None:
+            raise HTTPException(status_code=422, detail="give either w1+w2 or x+y")
+        return run_density_grid(ds, req.w1, req.w2, cons, budget=req.budget)
+    except KeyError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+class DesignAtRequest(BaseModel):
+    w1: list[float]
+    w2: list[float]
+    p: list[float]
+    constraints: list[Constraint] = []
+    budget: Budget = None
+
+
+@app.post("/api/design_at")
+def design_at(req: DesignAtRequest, ds: Dataset = Depends(current_dataset)):
+    """The cheapest design landing exactly on a Map position (or a central one,
+    without cost data), under the current constraints + budget."""
+    try:
+        return run_design_at(ds, req.w1, req.w2, req.p,
+                             [c.model_dump() for c in req.constraints], budget=req.budget)
+    except KeyError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+class OutlineRequest(BaseModel):
+    # the two rows of the projection, over the normalized axes (PCA loadings or
+    # star anchors) — the Map's frame is a request parameter, never server state
+    w1: list[float]
+    w2: list[float]
+    constraints: list[Constraint] = []
+    budget: Budget = None
+    # extra cost ceilings to contour on the unconstrained body
+    levels: list[float] = []
+
+
+@app.post("/api/outline")
+def outline(req: OutlineRequest, ds: Dataset = Depends(current_dataset)):
+    """Exact outline of the (optionally constrained) body under a linear 2-D
+    projection, plus nested cost contours — what turns the Map's point cloud into
+    something with an edge. Coordinates are w.x over NORMALIZED x; a centred
+    projection (PCA) adds its own offset on the client."""
+    if len(req.levels) > 8:
+        raise HTTPException(status_code=422, detail="at most 8 contour levels")
+    try:
+        return run_outline(ds, req.w1, req.w2, [c.model_dump() for c in req.constraints],
+                           budget=req.budget, levels=req.levels)
     except KeyError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/flexibility")
 def flexibility(req: FlexibilityRequest, ds: Dataset = Depends(current_dataset)):
-    """Exact remaining [min, max] per axis under the given constraints."""
-    return run_flexibility(ds, [c.model_dump() for c in req.constraints])
+    """Exact remaining [min, max] per axis under the given constraints, plus what
+    the constraints COST — the cheapest design that still satisfies them.
+
+    Both come from LPs on the same body, so they are always in step; putting the
+    price here rather than on its own endpoint also means the rail gets it on the
+    round-trip it was already making."""
+    cons = [c.model_dump() for c in req.constraints]
+    # Copy before adding `price`: the pristine call returns `ds.cache["flex_base"]`
+    # BY IDENTITY, so writing into it would poison the cache entry — every later
+    # pristine request would find a `price` already there (and two concurrent ones
+    # would write the same dict from different threads).
+    out = {**run_flexibility(ds, cons, budget=req.budget),
+           "price": run_price(ds, cons, budget=req.budget)}
+    return out
 
 
 @app.post("/api/marginals")
@@ -386,7 +596,7 @@ def marginals(req: MarginalsRequest, ds: Dataset = Depends(current_dataset)):
     if unknown:
         raise HTTPException(status_code=400, detail=f"unknown axes: {unknown}")
     n = max(200, min(int(req.n), 4000))
-    return run_marginals(ds, req.axes, n=n)
+    return run_marginals(ds, req.axes, n=n, budget=req.budget)
 
 
 @app.post("/api/generate")
@@ -394,7 +604,8 @@ def generate(req: GenerateRequest, ds: Dataset = Depends(current_dataset)):
     """Add the user's constraints to the polytope and re-sample fresh candidate
     designs from the constrained near-optimal region (projected into PCA space)."""
     cons = [c.model_dump() for c in req.constraints]
-    return run_generate(ds, req.sampler, req.n, cons, seed=req.seed)
+    return run_generate(ds, req.sampler, req.n, cons, seed=req.seed,
+                        budget=req.budget)
 
 
 @app.get("/api/clusters")
