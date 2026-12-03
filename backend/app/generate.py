@@ -8,6 +8,7 @@ from the Chebyshev center LP.
 from __future__ import annotations
 
 import time
+from functools import lru_cache
 
 import numpy as np
 from scipy.optimize import linprog
@@ -957,7 +958,11 @@ def dependence(ds, sampler: str, n: int = _DEPENDENCE_N) -> dict:
       non-monotonic coupling. The statistical analogue of the geometric facet
       'boxiness' — what actually trades off in the uniform near-optimal cloud.
     - **mutual information** (mi): k-NN (KSG-style) estimate, no binning; raw nats.
-    - **pearson**: the linear baseline (near-useless here — included for contrast).
+    - **pearson**: the linear baseline, and the only one of the three with a SIGN.
+      Measured on both shipped datasets it ranks the pairs almost exactly as dcor
+      does (Spearman of |pearson| vs dcor: 0.97 on v13, 0.95 on the demo), so the
+      matrix now opens on it; an earlier version of this line called it
+      "near-useless here", which the numbers do not support.
 
     All three are affine-invariant per axis, so normalized vs physical units give
     identical results; computed on a deterministic subsample (dCor is O(n^2)).
@@ -1055,6 +1060,110 @@ def geometric_coupling(ds):
             v = max(0.0, min(1.0, 1.0 - float(s_["boxiness"])))
             M[i][j] = M[j][i] = v
     return M
+
+
+@lru_cache(maxsize=64)
+def one_budget_baseline(n: int) -> dict:
+    """What every pair of the matrix would read on a body with NO structure to
+    find: `n` identical levers under one shared budget (x >= 0, sum(x) <= 1).
+
+    A uniform sample of that body is Dirichlet(1, ..., 1) on n+1 parts, so:
+    pearson is exactly -1/n, `geom` is exactly 0.5 (every pair's facet is the
+    triangle that fills half its box), and dcor / mi are measured once on a seeded
+    sample with the same estimators the matrix uses. It is the legend's reference
+    mark: a cell at or below it shows no more than a single shared budget would.
+    Depends only on n, never on a dataset, so a module-level cache is safe here.
+    """
+    if n < 2:
+        return {}
+    rng = np.random.default_rng(0)
+    X = rng.dirichlet(np.ones(n + 1), size=2000)[:, :n]
+    A0, A1 = _double_centered(X[:, 0]), _double_centered(X[:, 1])
+    dcor = float(np.sqrt(max(float((A0 * A1).mean()), 0.0)
+                         / np.sqrt(float((A0 * A0).mean()) * float((A1 * A1).mean()))))
+    from sklearn.feature_selection import mutual_info_regression
+    mi = float(np.mean([
+        mutual_info_regression(X[:, [1]], X[:, 0], n_neighbors=3, random_state=42)[0],
+        mutual_info_regression(X[:, [0]], X[:, 1], n_neighbors=3, random_state=42)[0],
+    ]))
+    return {"dcor": dcor, "mi": mi, "pearson": -1.0 / n, "geom": 0.5}
+
+
+PRICE_LEVELS = (0.25, 0.5, 0.75)
+
+
+def pair_prices(ds, levels=PRICE_LEVELS):
+    """What it COSTS to scale levers up, alone and two at a time — the matrix's
+    `price` metric.
+
+    For a level f, a lever is "at f" when it sits at or above `min + f*(max-min)`
+    of its exact range. `solo[l][i]` is the cheapest design with lever i at
+    levels[l]; `pair[l][i][j]` the cheapest with both. Each is one LP in the lifted
+    space (the same one `price()` solves: reintroduce the epigraph variable t, keep
+    the cost pieces, minimise t), with the floors as variable bounds. Values are the
+    premium on the 0..1 epsilon band — the share of the cost allowance used; None
+    means it cannot be done at any allowed cost.
+
+    The matrix draws `pair - solo_i - solo_j`: what the two cost together beyond
+    what they cost apart. That splits a coupling into its two causes, which the
+    excluded-area number (`geom`) mixes: levers that are each expensive (large solo,
+    remainder near zero — v13's electrolysis/DAC/CCS/battery) and levers that are
+    cheap alone but dear together (v13's PV + onshore wind: 0.04 + 0.00 alone, 0.31
+    together at f = 0.5). The sum of the solo prices is a REFERENCE, not a bound:
+    cost is convex, not additive, so the remainder can have either sign.
+
+    Raising only. A lever whose optimum is high costs money to LOWER (v13: biomass
+    at or below a quarter of its range costs 0.32) and no floor can show that.
+    Exact and sample-free; ~1 ms per LP (v13: 135 LPs, 0.15 s). Cached per dataset.
+    """
+    if not getattr(ds, "has_cost", False):
+        return None
+    cached = ds.cache.get("pair_price")
+    if cached is not None:
+        return cached
+    flex = flexibility(ds, [])
+    if not flex.get("feasible"):
+        return None
+    n = len(ds.axes)
+    lo, hi = np.zeros(n), np.zeros(n)
+    for k, r in enumerate(flex["ranges"]):
+        if r["min"] is None or r["max"] is None:
+            return None
+        lo[k] = (r["min"] - ds._offset[k]) / ds._scale[k]
+        hi[k] = (r["max"] - ds._offset[k]) / ds._scale[k]
+    A, b = np.asarray(ds.A, float), np.asarray(ds.b, float)
+    A_lift = np.vstack([
+        np.hstack([A, np.zeros((A.shape[0], 1))]),
+        np.hstack([ds._cost_A, -ds._cost_k[:, None]]),
+    ])
+    b_lift = np.concatenate([b, ds._cost_b])
+    c = np.zeros(n + 1)
+    c[n] = 1.0
+
+    def cheapest(idx, f):
+        bounds = [(None, None)] * n + [(0.0, 1.0)]
+        for i in idx:
+            # a hair inside the range: a floor exactly at the maximum is feasible
+            # on paper and infeasible to a solver's tolerance
+            bounds[i] = (lo[i] + f * (hi[i] - lo[i]) - 1e-9, None)
+        res = linprog(c, A_ub=A_lift, b_ub=b_lift, bounds=bounds, method="highs")
+        return float(np.clip(res.x[n], 0.0, 1.0)) if res.success else None
+
+    solo, pair = [], []
+    for f in levels:
+        s_ = [cheapest([i], f) for i in range(n)]
+        P = [[None] * n for _ in range(n)]
+        for i in range(n):
+            P[i][i] = s_[i]
+            for j in range(i + 1, n):
+                P[i][j] = P[j][i] = cheapest([i, j], f)
+        solo.append(s_)
+        pair.append(P)
+    out = {"levels": [float(f) for f in levels],
+           "slack_pct": float(100.0 * ds.epsilon),
+           "solo": solo, "pair": pair}
+    ds.cache["pair_price"] = out
+    return out
 
 
 def flexibility(ds, constraints=None, budget=None):

@@ -29,6 +29,7 @@ from .generate import projected_marginals as run_marginals
 from .generate import generate as run_generate
 from .generate import price as run_price
 from .generate import geometric_coupling as run_geometric
+from .generate import one_budget_baseline, pair_prices as run_pair_prices
 from .generate import shadow as run_shadow
 from .generate import outline as run_outline
 from .generate import density_grid as run_density_grid
@@ -39,6 +40,7 @@ from .generate import range_at as run_range_at
 from .generate import third_levers as run_third_levers
 from .generate import triples as run_triples
 from .generate import shadow_pairs as run_shadow_pairs
+from .staircase import staircase as run_staircase
 from .projections import METHODS, project
 
 app = FastAPI(title="Energy Explorer API", version="0.1.0")
@@ -160,6 +162,7 @@ def _warm(ds: Dataset, sid: str) -> dict:
     instantly. Returns the meta payload carrying the session id."""
     run_dependence(ds, "chrrt")
     run_shadow_pairs(ds)       # also fills the per-pair shadow cache
+    run_pair_prices(ds)        # the matrix's price metric (None without cost data)
     run_extremes(ds, "chrrt")
     run_flexibility(ds, [])
     return _meta_dict(ds, sid)
@@ -395,9 +398,9 @@ class MarginalsRequest(BaseModel):
 
 @app.get("/api/dependence")
 def dependence(sampler: str = Query("chrrt"), ds: Dataset = Depends(current_dataset)):
-    """Pairwise dependence between the 10 axes: distance correlation, mutual
-    information, and Pearson. Distance correlation/MI catch the nonlinear coupling
-    that Pearson misses in the uniform near-optimal cloud."""
+    """Pairwise dependence between the axes: Pearson (signed), distance correlation
+    and mutual information from the cloud, plus `geom` (exact facets), `price`
+    (exact LPs) and the one-shared-budget `baseline` the legend marks."""
     out = dict(run_dependence(ds, sampler))
     # A fourth matrix, computed from the exact facets rather than the cloud (see
     # generate.geometric_coupling). It rides along here so the matrix's metric
@@ -407,6 +410,18 @@ def dependence(sampler: str = Query("chrrt"), ds: Dataset = Depends(current_data
         out["geom"] = run_geometric(ds)
     except Exception:                       # never let a facet failure blank the matrix
         out["geom"] = None
+    # A fifth, in money rather than in area or in the cloud: what scaling levers
+    # up costs, alone and two at a time (generate.pair_prices; null without cost
+    # data). And the legend's reference mark: what a body with nothing to find —
+    # one shared budget — would read in every cell.
+    try:
+        out["price"] = run_pair_prices(ds)
+    except Exception:
+        out["price"] = None
+    try:
+        out["baseline"] = one_budget_baseline(len(ds.axes))
+    except Exception:
+        out["baseline"] = None
     return out
 
 
@@ -487,6 +502,16 @@ def triples(ds: Dataset = Depends(current_dataset)):
     lazy: it is the cubic term, so it is NOT part of the build warm-up — the tool
     opens without it and the list fills in when this returns."""
     return run_triples(ds)
+
+
+@app.get("/api/staircase")
+def staircase(ds: Dataset = Depends(current_dataset)):
+    """The coupling staircase: the tightest combination of every size, grown one
+    lever at a time (see staircase.py). The first call starts the sweep in a
+    background thread and every call returns a snapshot — `status` is running
+    until it is done, and `steps` grows meanwhile, so the matrix polls and draws
+    each bracket as it lands. About a minute on v13; never part of the build."""
+    return run_staircase(ds)
 
 
 class DensityRequest(BaseModel):

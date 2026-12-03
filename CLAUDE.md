@@ -526,6 +526,154 @@ in its upper (or lower) half and take the x–y facet again.
   there is one constraint vocabulary, now with a 2-D gesture for it.
 - The hash carries `third=`; hovering a three-way chip lights up all three rows.
 
+## The coupling staircase: k-way coupling drawn on the matrix (2026-11-23)
+
+The matrix reads the body two levers at a time and the three-way row three at a
+time; the **staircase** reads it k at a time along ONE path. `backend/app/staircase.py`,
+`GET /api/staircase`, the `staircase` toggle in the matrix head (`DependenceMatrix`),
+`stairsData` / `showStairs` in `App`, `stairs=1` in the share hash. Prototype and the
+exhaustive study it was checked against: `backend/scripts/multiway/exact/README.md`.
+
+- **What it is.** Start from the tightest pair (largest `geom`), then add, at every
+  size, the lever that leaves the least of the combination's box reachable. Each step
+  is the tightest combination of its size among those extending the previous one, so
+  the steps NEST; with the axes in *joining order* every step is the k×k block at the
+  top-left corner, framed by an L-bracket. The number in the diagonal cell of the
+  lever that joined is the step's `share`: 1 − vol(projection) / vol(box of the exact
+  per-lever ranges), i.e. the pair cells' `geom` extended to k levers. On v13 the
+  greedy path reproduces the exhaustive exact search (the tightest combination at
+  every size, within Monte-Carlo error): electro+DAC 36 % → +ccs 71 % → +battery
+  87 % → +wind-off 94 % → 97 / 98 / 99 / 99 %.
+- **Bracket weight = k-way reach, "beyond its parts".** The sub-combination shape
+  (every (k−1)-subvector completable on its own; its support is ONE LP over k
+  stitched copies of the system, no facets needed) extends past the real projection
+  by this share of the real width, in the worst of a fixed direction family
+  (2^(k−1) diagonal sign patterns, capped at 32; the body's own facet normals with
+  full support on S; 40 seeded random). 0.73 → 0.45 → 0.28 → 0.25 → ≤ 0.05 on v13:
+  the structure thins out after wind offshore and the brackets go to hairlines.
+  `REACH_SOLID = 0.2` separates solid from thin.
+- **The share above pairs is Monte Carlo**: uniform points in the box, each tested by
+  an exact LP (does a design with these k values exist?). A point a cached pair facet
+  already rules out skips the LP — most of them beyond size 3 — one free lever is an
+  interval test, none is a direct check. 2,000 points per candidate while choosing;
+  every candidate within 3 s.e. of the leader is refined to 6,000 (with 2,000 the
+  true winner can sit third); 6,000 behind every drawn number (s.e. ≈ ±0.4 points,
+  shipped as `share_se`). v13: 22 s, the demo: 8 s, serial — HiGHS does not release
+  the GIL, so threads buy nothing, but the main thread stays responsive meanwhile.
+- **Margins are reported, not hidden.** `margin` = the share gap to the runner-up
+  ± s.e.; the caption says *clear / narrow / a coin toss*. On v13 steps 3–5 are
+  decided (0.044, 0.034, 0.011) and steps 6–8 are coin tosses (≤ 0.005): the order
+  after wind offshore is arbitrary, and the thin brackets say so visually. Don't
+  "fix" a different order on a re-run; it is within noise.
+- **A second staircase**, mirror-anchored at its last lever: the pair of consecutive
+  levers beyond the solid core with the largest reach, extended toward the corner
+  while the extended block stays solid (never down to a prefix — that is a core
+  bracket). A max of reach over blocks of DIFFERENT sizes always picks a pair (reach
+  falls with size), so growth decides the length, not a maximum. v13: PV+wind-on →
+  +wind-off → +battery (22 / 53 / 74 %), the renewables, bridged to the core by wind
+  offshore; demo: tram+cycle → +metro. Its numbers ride pills on the block's top
+  edge, because the diagonal cells belong to the core.
+- **Allowance, in plain words**: `sum_max` ("at most 1.4 of 4 at full scale", the
+  largest sum of normalised lever values the body allows; k would be independent)
+  and `common` ("all 4 at 34 % at once"), one LP each; shown in the caption on hover.
+- **Runs in a daemon thread per dataset**, state in `ds.cache["staircase"]`, never
+  module state (`_START` guards only the creation of the state). The first
+  `GET /api/staircase` starts it and every call returns a deepcopy snapshot; `steps`
+  grows while `status === "running"`. **Not in `_warm`** and not started by the
+  build: `App` polls it every 1.5 s once the triples are in, so the two lazy sweeps do
+  not compete for one core. The matrix draws each bracket as it lands (`in:draw`,
+  staggered, stilled under reduce-motion) and cells and labels slide to their new slot
+  (`.mv`: a transition on the transform attribute, keyed each blocks by axis name) —
+  while the sweep runs the matrix visibly re-sorts itself as each lever joins.
+- **The layer is a path over ALL axes.** With an axis hidden `stairsUsable` is false
+  and the toggle is disabled with a title saying so. Switching it on also switches the
+  metric to `geom` (when available): one measure, cells and brackets. Hovering a
+  bracket lights its block, fades the rest, lights its levers' Profiles rows
+  (`onhoverpair` with the whole set) and writes two caption lines; a click pins it;
+  brackets are focusable (Enter pins). With the layer on the caption is two FIXED
+  lines — a mode switch, not a hover, so the matrix does not shift under the cursor.
+- **Not drawn**: combinations that are not consecutive in the joining order (on v13
+  e.g. electro+battery+biomass). The exact study keeps all 501; this view is the
+  path, not the lattice.
+
+## The matrix: fixed scale, signed Pearson, a per-lever strip, price (2026-11-30)
+
+Four changes to `DependenceMatrix`, each answering a measured weakness of the
+matrix as it stood. Backend: `generate.pair_prices`, `generate.one_budget_baseline`;
+both ride on `GET /api/dependence` as `price` and `baseline`.
+
+- **The colour scale is FIXED per metric, never stretched to the strongest cell.**
+  It ran 0..max, so v13 (max dCor 0.34) looked exactly as dramatic as the demo
+  (0.90). Now dcor / geom are drawn on 0..1 and Pearson / price on −1..+1, the same
+  on every dataset; only MI, which has no upper bound, still ends at the data's
+  maximum (and its tooltip says so). The ramp position is `(v/max)^0.5` (`GAMMA`):
+  on a linear 0..1 scale v13's whole matrix is eight shades of purple. The legend
+  is drawn linear in VALUE, so the compression is visible rather than hidden.
+- **The legend carries two marks** (`.lg-range`, `.lg-tick`), keyed in the caption's
+  second line: the stretch of the scale this dataset covers, and the **one-shared-
+  budget baseline** — what every pair reads on a body with nothing to find, n
+  identical levers under `sum(x) <= 1`. Uniform on that body is Dirichlet(1,…,1), so
+  Pearson is exactly −1/n and `geom` exactly 0.5; dcor and MI are measured once per
+  n on a seeded sample (n = 9: dcor ≈ 0.11). About 20 of v13's 36 dCor cells are at
+  or below it, and every v13 `geom` cell is below 0.5. Depends only on n, so its
+  `lru_cache` is NOT a violation of "never cache polytope results in a global".
+- **The matrix opens on signed Pearson** (`App.DEFAULT_METRIC`), on a diverging
+  ramp. dCor ranks the pairs almost exactly as |Pearson| does — Spearman 0.97 on
+  v13, 0.95 on the demo — so the old tooltip ("near-useless here") was wrong, the
+  experts' own note was "Pearson is the most intuitive", and Pearson has a sign.
+  The rank agreement is computed live (`rankAgree`) and written into the tooltip,
+  so an uploaded polytope gets its own answer; below 0.8 the tooltip sends the
+  reader to dcor instead. dcor and mi are still one click away.
+- **Blue = the two COMPETE, orange = they GO TOGETHER, everywhere**
+  (`colors.ts:divColor`). The poles are the facet-category hues (`tradeoff` blue,
+  `dependency` orange), so a trade-off outline, a negative correlation and a pair
+  that costs more together than apart are one colour. That is why price passes
+  `-pos(v)`: a POSITIVE remainder competes.
+- **The diverging ramp's NEUTRAL follows the theme; its hues do not.** The one
+  exception to "the heatmap ramp is theme-independent". With a single dark neutral,
+  the light matrix's blackest cells were the pairs with no correlation at all. Each
+  theme's midpoint now sits near its own surface and both arms pass through the
+  same pole at mid-arm. The matrix takes a `theme` prop for this. Viridis is
+  unchanged.
+- **A signed value inside the noise gets the neutral colour** (`quiet`): for
+  Pearson, two standard errors of the estimate (2/√n, 0.05 at n = 1,500); for price,
+  the rounding of the printed number. The square-root scale otherwise paints +0.01
+  and −0.01 in opposite hues. The number is still printed and the caption says
+  "within sampling noise".
+- **The in-cell ink is computed from the fill** (`colors.ts:darkInkOn`), replacing
+  the hand-measured `VAL_INK_AT` — it lands on the same 0.475 crossover for viridis
+  and works for the diverging ramp in both themes.
+- **The per-lever strip** in the right gutter (which existed anyway, for centring):
+  each lever's average over its pairs, as a bar and a number, and under it
+  `explains N%` — the R² of the best fit `cell ≈ score(row) + score(column)`
+  (closed form, `explained`). **On v13 the `geom` matrix is 89 % a list**; dcor is
+  29 %, Pearson 31 %; on the demo `geom` is 19 %, dcor 17 %, Pearson 16 %. The
+  strip says which matrix you are looking at. Hovering a bar lights that lever's Profiles row.
+- **`price` — what scaling levers up costs.** `pair_prices` solves, for levels
+  25 / 50 / 75 % of each lever's exact range, the cheapest design with one lever at
+  or above the level (`solo`) and with two (`pair`): one lifted LP each, the same
+  one `price()` solves, floors as variable bounds (v13: 135 LPs, 0.15 s; warmed at
+  build; null without cost data, and then the button is not offered). The DIAGONAL
+  shows the solo price, the strip the same as a bar in a track as long as the whole
+  allowance, and a CELL the remainder `pair − solo_i − solo_j` in points of cost
+  premium; ✕ = no design within the allowance has both. It separates two causes
+  that `geom` mixes:
+  - *each is expensive* — v13's electrolysis / DAC / CCS / battery cost 4.0 / 4.6 /
+    4.1 / 3.3 % alone at half scale and their remainders are within ±1.2 pts. The
+    staircase's joining order is, on v13, this price list.
+  - *cheap alone, dear together* — PV + onshore wind: 0.4 % and 0 % alone, 3.1 %
+    together. On the demo the top pair (retrofit + housing, +1.4 pts) is of this
+    kind, and there the joining order is NOT the price list.
+  The sum of the solo prices is a reference, not a bound (cost is convex, not
+  additive). **Raising only**: biomass at or below a quarter of its range costs
+  3.2 % and no floor shows it. Not live under the user's brushes or budget — like
+  every other matrix metric it describes the unconstrained body.
+- **The caption is always two fixed lines** now (it was two only with the staircase
+  on): the first answers the cursor, the second is the standing key. `.head` wraps,
+  because with a facet docked five metrics + the level selector no longer fit.
+- `metric=` in the share hash is written only when it differs from the default, so
+  **links made before this date carry no metric and now open on Pearson**, not dcor.
+
 ## Data — 9 axes = 9 technologies (cost is NOT a design axis)
 
 **Units** (shipped in the npz as `units`, surfaced via `/api/meta`, abbreviated by
@@ -597,9 +745,9 @@ key travels inside the npz, and the friendly name carries "(demo)".
 
 `/api/health`, `/api/meta`, `/api/projection`, `/api/color` (accepts
 `net_present_cost`), `/api/samples` (ships `cost`/`cost_premium`),
-`/api/extremes`, `/api/dependence`, `/api/shadow_pairs`, `POST /api/shadow`, `POST /api/outline`, `POST /api/density`,
+`/api/extremes`, `/api/dependence` (pearson / dcor / mi + `geom`, `price`, `baseline`), `/api/shadow_pairs`, `POST /api/shadow`, `POST /api/outline`, `POST /api/density`,
 `POST /api/design_at`, `POST /api/third_levers`,
-`POST /api/conditional`, `POST /api/range_at`, `/api/triples`,
+`POST /api/conditional`, `POST /api/range_at`, `/api/triples`, `/api/staircase`,
 `POST /api/flexibility` (also returns the constraints' `price`), `POST /api/marginals`,
 `POST /api/generate` (ships `cost`/`cost_premium` per candidate), `/api/clusters`,
 `/api/datasets` (list preloaded polytopes), `POST /api/build/preloaded`
@@ -848,7 +996,9 @@ user's choice wins in both directions and persists to `localStorage`.
   `.val` is white below `VAL_INK_AT` and `#10151c` above it, a deliberate pair of
   literals, because the surface it sits on no longer depends on the theme. The
   crossover of the two contrast curves is t = 0.475, where both land at ~4.4:1 (the
-  old 0.55 threshold left a 3.37:1 worst case).
+  old 0.55 threshold left a 3.37:1 worst case). **Since 2026-11-30 the ink is
+  computed from the fill (`darkInkOn`) and the signed metrics use a diverging ramp
+  whose NEUTRAL does follow the theme — see *The matrix: fixed scale…* above.**
   The MARK ramp (scatter points, PC lines, facet dots) is still theme-dependent —
   those sit on the surface and have to stay visible against it.
 - **Frost, not shadow.** `--shadow-md/lg` are `none`; panels are separated from

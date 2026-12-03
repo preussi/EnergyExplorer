@@ -2,8 +2,9 @@
   import {
     getMeta, getProjection, getColor, getSamples, getClusters, getExtremes, generate,
     getFlexibility, getDependence, getShadowPairs, getMarginals, getOutline, getTriples,
+    getStaircase,
     getFrameDensity, getDesignAt, type DensityGrid,
-    type Triple,
+    type Triple, type Staircase,
     type Meta, type Projection, type ColorData, type SamplesData, type ClustersData,
     type GenerateResult, type ConstraintInput, type ExtremeDesign, type FlexRange,
     type Dependence, type DependenceMetric, type ShadowPair, type Marginals,
@@ -83,9 +84,13 @@
   // in the Coupling matrix, which docks it beside the matrix (and ⛶ maximizes it).
   // Parallel coords have no tab either — they are the bottom strip in both views.
   let viewMode = $state<"map" | "coupling">("coupling");
-  // pairwise dependence (dCor / MI / Pearson) for the Coupling matrix
+  // pairwise dependence for the Coupling matrix. It opens on signed PEARSON: on
+  // both shipped datasets it ranks the pairs like distance correlation does (rank
+  // agreement 0.97 / 0.95), it is the one experts called intuitive, and it is the
+  // only cloud metric with a sign. dCor / MI / geom / price are a click away.
+  const DEFAULT_METRIC: DependenceMetric = "pearson";
   let depData = $state.raw<Dependence | null>(null);
-  let depMetric = $state<DependenceMetric>("dcor");
+  let depMetric = $state<DependenceMetric>(DEFAULT_METRIC);
   let shadowPairs = $state.raw<ShadowPair[]>([]);   // boxiness per pair (facet fallback order)
   // a pair to draw in the facet panel (set by clicking a heatmap cell); one-shot,
   // FacetView consumes and clears it (see onconsumepair).
@@ -112,6 +117,33 @@
     getTriples()
       .then((r) => { if (triplesFor === id) triplesData = r.triples; })
       .catch(() => { if (triplesFor === id) triplesData = []; });
+  });
+  // ---- the coupling staircase ----
+  // The tightest combination of every size, grown one lever at a time (see
+  // backend/app/staircase.py). Its sweep runs in the backend for about a minute,
+  // so it is polled: every answer carries the steps found so far and the matrix
+  // draws each bracket as it lands. Started once the triples are in, so the two
+  // lazy sweeps do not compete for the same core.
+  let stairsData = $state.raw<Staircase | null>(null);
+  let showStairs = $state(false);
+  let stairsFor: string | null = null;
+  $effect(() => {
+    const id = meta?.dataset.id ?? null;
+    if (!started || !id || triplesData === null || stairsFor === id) return;
+    stairsFor = id;
+    stairsData = null;
+    let failures = 0;
+    const poll = () => {
+      if (stairsFor !== id) return;
+      getStaircase()
+        .then((r) => {
+          if (stairsFor !== id) return;
+          stairsData = r;
+          if (r.status === "running") setTimeout(poll, 1500);
+        })
+        .catch(() => { if (stairsFor === id && ++failures < 4) setTimeout(poll, 4000); });
+    };
+    poll();
   });
   /** merge a 2-D cut from the facet into the row brushes (null = clear the pair's) */
   function onFacetBox(cuts: { axis: string; min: number; max: number }[] | null, pair: string[]) {
@@ -780,7 +812,7 @@
     brushConstraints = [];
     facetSel = null; couplingPair = null; couplingFull = false; facetThird = null;
     shadowPairs = []; depData = null; // force the dependence/shadow-pair effects to refetch
-    depMetric = "dcor";               // `geom` may not exist on the next dataset
+    depMetric = DEFAULT_METRIC;       // `geom` / `price` may not exist on the next dataset
     try {
       const m = await getMeta();
       meta = m;
@@ -1068,6 +1100,7 @@
     metric?: DependenceMetric;
     pair?: { x: string; y: string };
     third?: string;
+    stairs?: boolean;
   }
   const num = (v: number) => String(+v.toPrecision(6));
   function encodeShare(): string {
@@ -1083,9 +1116,10 @@
     const hidden = (meta?.axes ?? []).filter((a) => dimEnabled[a] === false);
     if (hidden.length) q.push("hide=" + hidden.map(enc).join(","));
     if (field) q.push(`color=${enc(field)}`);
-    if (depMetric !== "dcor") q.push(`metric=${depMetric}`);
+    if (depMetric !== DEFAULT_METRIC) q.push(`metric=${depMetric}`);
     if (couplingPair) q.push(`pair=${enc(couplingPair.x)}~${enc(couplingPair.y)}`);
     if (couplingPair && facetThird) q.push(`third=${enc(facetThird)}`);
+    if (showStairs) q.push("stairs=1");
     return q.join("&");
   }
   function parseShare(hash: string): Share | null {
@@ -1103,10 +1137,11 @@
     if (q.get("hide")) sh.hide = q.get("hide")!.split(",");
     if (q.get("color")) sh.color = q.get("color")!;
     const m = q.get("metric");
-    if (m === "mi" || m === "pearson" || m === "geom") sh.metric = m;
+    if (m === "dcor" || m === "mi" || m === "pearson" || m === "geom" || m === "price") sh.metric = m;
     const pr = (q.get("pair") ?? "").split("~");
     if (pr.length === 2 && pr[0] && pr[1]) sh.pair = { x: pr[0], y: pr[1] };
     if (q.get("third")) sh.third = q.get("third")!;
+    if (q.get("stairs") === "1") sh.stairs = true;
     return sh;
   }
   /** Re-ask a shared question. Everything is validated against THIS dataset's
@@ -1115,6 +1150,7 @@
     const axes = new Set(meta?.axes ?? []);
     if (sh.view) viewMode = sh.view;
     if (sh.metric) depMetric = sh.metric;
+    if (sh.stairs) showStairs = true;
     if (sh.budget != null && hasCost) budget = sh.budget;
     if (sh.hide) {
       const hide = sh.hide.filter((a) => axes.has(a));
@@ -1341,14 +1377,23 @@
       axes: idx.map((i) => dp.axes[i]),
       dcor: sub(dp.dcor), mi: sub(dp.mi), pearson: sub(dp.pearson),
       geom: dp.geom ? sub(dp.geom) : dp.geom,
+      // a price is a statement about the BODY, so hiding an axis only drops its
+      // row and column — the surviving numbers do not change
+      price: dp.price ? {
+        ...dp.price,
+        solo: dp.price.solo.map((s) => idx.map((i) => s[i])),
+        pair: dp.price.pair.map((P) => idx.map((i) => idx.map((j) => P[i][j]))),
+      } : dp.price,
     };
   });
 
   // `geom` is null when the facets it reads are not all computed. The matrix used
   // to fall back to dCor VALUES while the legend and caption still said "excluded
   // area" — so the fallback is made here, on the metric itself, label included.
+  // Same for `price`, which is null on a polytope without cost data.
   const effMetric = $derived<DependenceMetric>(
-    depMetric === "geom" && !depView?.geom ? "dcor" : depMetric);
+    (depMetric === "geom" && !depView?.geom) || (depMetric === "price" && !depView?.price)
+      ? DEFAULT_METRIC : depMetric);
 
   // ---- axis captions ----
   function topTechs(comp: number[], names: string[], k = 2): string {
@@ -1994,6 +2039,16 @@
           triples={triplesData}
           activeThird={facetThird}
           ontriple={(t) => { facetSel = { x: t.x, y: t.y }; couplingPair = { x: t.x, y: t.y }; facetThird = t.z; }}
+          staircase={stairsData}
+          {showStairs}
+          {reduceMotion}
+          {theme}
+          onstairs={(v) => {
+            showStairs = v;
+            // the brackets' numbers are the geometric measure extended to k levers,
+            // so the cells switch to `geom` with the layer: one measure in one picture
+            if (v && depView?.geom) depMetric = "geom";
+          }}
         />
       </div>
       {#if couplingPair}

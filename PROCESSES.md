@@ -567,6 +567,21 @@ each pair: the **lower-left** holds the dependence value (color + number), the
 polygon, fetched per pair and scaled into the cell) — statistical coupling on one
 side, geometric shape on the other.
 
+**Scale, default metric, strip, price (2026-11-30).** The colour scale is fixed
+per metric (0..1, or −1..+1 for the signed ones; ramp position `(v/max)^0.5`), not
+stretched to the strongest cell, and the legend marks this dataset's range and the
+*one-shared-budget baseline*: for n identical levers under `sum(x) ≤ 1` the uniform
+law is Dirichlet(1,…,1), so Pearson = −1/n and `1 − boxiness` = 1/2 exactly, with
+dCor and MI measured on a seeded sample. The matrix opens on **signed Pearson**
+(Spearman of |Pearson| vs dCor over the pairs: 0.97 on v13, 0.95 on the demo). A
+strip beside the matrix gives each lever's average over its pairs and the R² of the
+additive fit `M_ij ≈ a_i + a_j` — closed form on a complete matrix:
+`A = Σr_i / (2n − 2)`, `a_i = (r_i − A) / (n − 2)` with `r_i` the row sums — 89 %
+for `geom` on v13, 29 % for dCor. A fifth metric, **price**, is exact: for a level
+f, `solo_i` = the cheapest design with `x_i ≥ lo_i + f·(hi_i − lo_i)` and `pair_ij`
+the cheapest with both floors (the lifted LP of §cost, floors as bounds); a cell
+shows `pair_ij − solo_i − solo_j`. See CLAUDE.md, *The matrix: fixed scale…*.
+
 **Axis order — clustered by proximity.** The axes are ordered by **hierarchical
 clustering** on the coupling values, the construction used by
 [Amumo](https://github.com/ginihumer/Amumo)'s "cluster matrix by similarity"

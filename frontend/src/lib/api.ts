@@ -355,7 +355,19 @@ export function flipGaps(g: CornerGaps): CornerGaps {
  *  facet, i.e. the fraction of the rectangle of individually-possible pairs that
  *  is not jointly possible. Deterministic and sample-free, but it answers a
  *  different question — see generate.geometric_coupling. */
-export type DependenceMetric = "dcor" | "mi" | "pearson" | "geom";
+export type DependenceMetric = "dcor" | "mi" | "pearson" | "geom" | "price";
+
+/** What scaling levers up COSTS, alone and two at a time (generate.pair_prices):
+ *  the cheapest design with a lever — or two — at or above `levels[l]` of its exact
+ *  range, as the share of the cost allowance used (0..1); null = cannot be done at
+ *  any allowed cost. `slack_pct` is the whole allowance as a cost premium (10 on
+ *  v13), so `value * slack_pct` is the premium in percent. Exact LPs, no sampling. */
+export interface PairPrice {
+  levels: number[];
+  slack_pct: number;
+  solo: (number | null)[][];          // [level][axis]
+  pair: (number | null)[][][];        // [level][axis][axis], diagonal = solo
+}
 
 export interface Dependence {
   sampler: string;
@@ -363,9 +375,15 @@ export interface Dependence {
   n: number;
   dcor: number[][];    // distance correlation, [0,1], 0 iff independent
   mi: number[][];      // mutual information (nats), k-NN estimate
-  pearson: number[][]; // linear baseline, [-1,1]
+  pearson: number[][]; // linear, signed, [-1,1] — the matrix's default
   /** 1 - boxiness of the exact facet; null if the facet sweep is unavailable */
   geom?: number[][] | null;
+  /** null when the dataset carries no cost data */
+  price?: PairPrice | null;
+  /** what every cell would read on a body with nothing to find — n identical
+   *  levers under ONE shared budget (generate.one_budget_baseline). The legend's
+   *  reference mark. */
+  baseline?: Partial<Record<"dcor" | "mi" | "pearson" | "geom", number>> | null;
 }
 
 export function getDependence(sampler: string): Promise<Dependence> {
@@ -439,6 +457,56 @@ export interface Triple {
 }
 export function getTriples(): Promise<{ triples: Triple[]; complete: boolean }> {
   return getJSON("/api/triples");
+}
+
+/** One step of the coupling staircase: the tightest combination of `size` levers
+ *  that extends the previous step (see backend/app/staircase.py). `share` is the
+ *  app's `geom` for k levers — the share of the combination's box no design
+ *  reaches — exact for the pair, Monte Carlo (± `share_se`) above it. `reach` is
+ *  what the combination adds BEYOND its parts: how far the shape its sub-
+ *  combinations allow extends past the real one, as a share of the real width;
+ *  null where it was not measured. `sum_max` / `common`: "at most sum_max of
+ *  size at full scale" and "all of them at `common` of their ranges at once". */
+export interface StairStep {
+  size: number;
+  set: string[];
+  joined: string | null;
+  share: number;
+  share_se: number;
+  exact: boolean;
+  margin: { value: number; se: number; runner_up: string } | null;
+  candidates: { axis: string; share: number; se: number }[] | null;
+  reach: number | null;
+  reach_mean: number | null;
+  sum_max: number;
+  common: number;
+}
+export interface StairBlock extends Omit<StairStep, "joined" | "margin" | "candidates" | "reach_mean"> {
+  lo: number;   // positions in `order`, inclusive
+  hi: number;
+  reach: number;
+}
+export interface Staircase {
+  status: "running" | "done" | "error" | "unavailable";
+  phase: string;
+  progress: number;
+  axes: string[];
+  /** joining order — grows while the sweep runs (the first two are the pair) */
+  order: string[];
+  steps: StairStep[];
+  /** the strongest block of consecutive levers beyond the core, as its own
+   *  staircase anchored at `anchor` (its last lever); null when none qualifies */
+  second: { anchor: string; lo: number; hi: number; solid_end: number; steps: StairBlock[] } | null;
+  second_note: string | null;
+  reach_solid: number;
+  n_label: number;
+  seconds: number | null;
+  error: string | null;
+  reason: string | null;
+}
+/** Starts the sweep on first call; poll while `status === "running"`. */
+export function getStaircase(): Promise<Staircase> {
+  return getJSON("/api/staircase");
 }
 
 /** Density of designs under a 2-D projection: `values` is row-major

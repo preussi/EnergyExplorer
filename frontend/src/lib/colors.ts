@@ -160,6 +160,66 @@ export function colorFor(
   return markColor((v - min) / (max - min || 1), theme);
 }
 
+// ---- the DIVERGING heatmap ramp (signed metrics: Pearson, price) ----
+// Two hues and a neutral midpoint. The HUES are theme-independent for the same
+// reason viridis is (see the header): a cell must not change hue when the theme
+// flips. The NEUTRAL is not, and that is the one deliberate exception to "the
+// heatmap ramp does not follow the theme". A diverging midpoint means "nothing
+// here", and it has to recede into its surface: with one dark neutral for both
+// themes, the light matrix's heaviest, blackest cells were exactly the pairs with
+// no correlation at all — noise drawn as the loudest thing in the picture. So
+// each theme's midpoint sits near its own surface and each arm moves AWAY from it
+// toward the same pole hue (OKLab L, checked monotone and matched arm for arm:
+// dark 0.34 -> 0.62 -> 0.88 / 0.87, light 0.94 -> 0.62 -> 0.43 / 0.45). Both
+// themes pass through the pole at the middle of the arm, so a mid-strength cell
+// is the same colour in both.
+//
+// The poles are the facet-category hues on purpose: BLUE is `tradeoff`, ORANGE is
+// `dependency`. So blue means "these two compete" wherever it appears — a
+// trade-off outline in the upper triangle, a negative correlation, a pair that
+// costs more together than apart — and orange means "these two go together".
+type RGB = [number, number, number];
+const POLE_COMPETE: RGB = [0.224, 0.529, 0.898];    // #3987e5, the trade-off blue
+const POLE_TOGETHER: RGB = [0.851, 0.349, 0.149];   // #d95926, the dependency orange
+const DIV = {
+  dark: {
+    compete: [[0.204, 0.220, 0.251], POLE_COMPETE, [0.725, 0.863, 1.0]] as RGB[],
+    together: [[0.204, 0.220, 0.251], POLE_TOGETHER, [1.0, 0.788, 0.639]] as RGB[],
+  },
+  light: {
+    compete: [[0.914, 0.925, 0.941], POLE_COMPETE, [0.082, 0.290, 0.620]] as RGB[],
+    together: [[0.914, 0.925, 0.941], POLE_TOGETHER, [0.561, 0.196, 0.059]] as RGB[],
+  },
+};
+function lerpStops(S: [number, number, number][], t: number): [number, number, number] {
+  const x = Math.max(0, Math.min(1, t)) * (S.length - 1);
+  const j = Math.min(Math.floor(x), S.length - 2);
+  const f = x - j;
+  return [0, 1, 2].map((c) => S[j][c] + (S[j + 1][c] - S[j][c]) * f) as [number, number, number];
+}
+/** Diverging cell colour for t in [-1, 1]: negative = the two COMPETE (blue),
+ *  positive = they GO TOGETHER (orange), 0 = the theme's neutral midpoint. Takes
+ *  `theme` explicitly so a Svelte template re-renders on a flip. */
+export function divColor(t: number, theme: "dark" | "light" = activeTheme): string {
+  const D = DIV[theme];
+  return hex(lerpStops(t < 0 ? D.compete : D.together, Math.abs(t)));
+}
+
+/** Whether dark ink reads better than white on this fill (WCAG contrast against
+ *  the two inks the matrix uses). Chosen against the CELL, never the theme — the
+ *  cell colours are theme-independent, so the readable ink is too. For viridis the
+ *  switch lands at t = 0.475, the crossover measured by hand before this existed. */
+export function darkInkOn(fill: string): boolean {
+  const lum = (h: string) => {
+    const c = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255)
+      .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  };
+  if (!/^#[0-9a-f]{6}$/i.test(fill)) return false;
+  const L = lum(fill);
+  return (L + 0.05) / (lum("#10151c") + 0.05) > 1.05 / (L + 0.05);
+}
+
 /** Heatmap cell colour. Theme-independent by design (see the header): the same
  *  dependence value is the same colour on both surfaces. It used to take `theme`
  *  so the Svelte template would re-run on a flip — it no longer needs to, because

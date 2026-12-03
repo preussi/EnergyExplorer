@@ -10,7 +10,9 @@ own `.npz`) and a sample count, then "Generate & Explore" builds the dataset —
 backend **generates a uniform near-optimal sample cloud** from the polytope
 (hit-and-run) and precomputes every view — and drops you into the tool (Coupling
 matrix and a PCA/STAR Map, with parallel coords / violins as a strip under both).
-Clicking a cell in the Coupling matrix opens that pair's exact facet beside it.
+Clicking a cell in the Coupling matrix opens that pair's exact facet beside it. The **staircase** toggle on the matrix re-orders the levers by when they join the
+tightest combination and frames each size with a bracket — multi-way coupling in the
+same picture as the pairs (see CLAUDE.md, *The coupling staircase*).
 
 ```
 backend/     FastAPI + numpy + scikit-learn + scipy
@@ -79,6 +81,7 @@ to keep them across rebuilds. See [PROCESSES.md](PROCESSES.md) §16.
 
 | endpoint           | purpose                                              |
 |--------------------|------------------------------------------------------|
+| `GET /api/staircase` | the coupling staircase: the tightest combination of each size, grown one lever at a time (poll while `status` is `running`) |
 | `GET /api/health`  | liveness                                             |
 | `GET /api/datasets`| preloaded polytopes to build from                    |
 | `POST /api/build/preloaded` · `POST /api/build/upload` | generate the cloud + warm all views; return meta |
